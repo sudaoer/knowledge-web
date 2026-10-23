@@ -1,0 +1,12 @@
+.pixi/
+node_modules/
+knowledge_web/static/
+__pycache__/
+.pytest_cache/
+*.pyc
+.state/
+knowledge-web.local.toml
+test-results/
+playwright-report/
+*.egg-info/
+dist/

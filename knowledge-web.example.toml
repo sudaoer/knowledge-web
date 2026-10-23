@@ -1,0 +1,7 @@
+# 相对路径以本配置文件所在目录为基准。
+knowledge_root = "../../knowledge"
+pdf2html_root = "../PDF2HTML"
+state_dir = ".state"
+
+# 仅列出需要展示的外部报告目录、图片目录或具体文件。
+readonly_roots = []

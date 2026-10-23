@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "knowledge-web"
+version = "0.1.0"
+description = "本地 Markdown 知识库与双语论文批注工具"
+requires-python = ">=3.12"
+dependencies = ["fastapi>=0.116,<1", "uvicorn>=0.35,<1", "pydantic>=2.12,<3", "httpx>=0.28,<1", "pyyaml>=6,<7", "markdown-it-py>=4,<5"]
+
+[project.scripts]
+knowledge-web = "knowledge_web.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["knowledge_web*"]
+
+[tool.setuptools.package-data]
+knowledge_web = ["static/**/*", "static/*", "licenses/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["browser: 需要 Chromium 的浏览器交互测试"]
+
+[tool.pyright]
+include = ["knowledge_web", "tests"]
+exclude = ["knowledge_web/static"]
+typeCheckingMode = "strict"
+pythonVersion = "3.12"

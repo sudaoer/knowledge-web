@@ -1,0 +1,29 @@
+[workspace]
+name = "knowledge-web"
+version = "0.1.0"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = ">=3.12,<3.13"
+pip = ">=25,<27"
+
+[pypi-dependencies]
+fastapi = ">=0.116,<1"
+uvicorn = ">=0.35,<1"
+pydantic = ">=2.12,<3"
+httpx = ">=0.28,<1"
+httpx2 = ">=2,<3"
+pyyaml = ">=6,<7"
+types-pyyaml = "*"
+markdown-it-py = ">=4,<5"
+pytest = ">=8,<10"
+pyright = ">=1.1.400,<2"
+playwright = ">=1.55,<2"
+
+[tasks]
+serve = "python -m knowledge_web serve"
+test = "python -m pytest tests -q -m 'not browser'"
+test-browser = "python -m pytest tests -q -m browser"
+typecheck = "python -m pyright"
+install-browser = "python -m playwright install chromium --only-shell"
