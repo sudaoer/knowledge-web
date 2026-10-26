@@ -2,9 +2,31 @@
 // Copyright (c) 2026 sudaoer；MIT 许可全文见 ./LICENSE.pdf2html。
 import { describe, expect, it } from "vitest";
 
-import { renderEquation, renderRich } from "./rendering";
+import { renderAlgorithm, renderEquation, renderRich } from "./rendering";
 
 describe("安全正文渲染", () => {
+  it("算法逐行保留缩进和空行，渲染公式并保留原始编号", () => {
+    const container = document.createElement("div");
+    container.innerHTML = renderAlgorithm("Algorithm 1\nfor $t=1$ do\n    7. Update $x_t$\n\t# Done\n\nend for");
+    const lines = container.querySelectorAll<HTMLElement>(".algorithm-line");
+    expect(lines).toHaveLength(6);
+    expect(lines[2].style.paddingInlineStart).toBe("4ch");
+    expect(lines[3].style.paddingInlineStart).toBe("4ch");
+    expect(lines[2].textContent).toContain("7. Update");
+    expect(lines[3].textContent).toBe("# Done");
+    expect(lines[4].querySelector("br")).not.toBeNull();
+    expect(container.querySelectorAll(".katex")).toHaveLength(2);
+    expect(container.querySelector("pre, code, ol, h1, .katex-error")).toBeNull();
+  });
+
+  it("算法正文不执行原始 HTML", () => {
+    const container = document.createElement("div");
+    container.innerHTML = renderAlgorithm('<img src="x" onerror="alert(1)">\n    $x$');
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toContain('<img src="x" onerror="alert(1)">');
+    expect(container.querySelector("[data-math]")?.getAttribute("data-math")).toBe("x");
+  });
+
   it("渲染数学公式并拒绝源 HTML", () => {
     const output = renderRich("Value is $x^2$. <script>alert(1)</script>");
     expect(output).toContain("katex");

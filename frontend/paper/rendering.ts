@@ -153,11 +153,8 @@ function renderSafeTable(value: string): string {
   return DOMPurify.sanitize(table.innerHTML);
 }
 
-export function renderRich(value: string, allowTable = false): string {
+function renderMarkdown(value: string, inline = false): string {
   if (!value.trim()) return "";
-  if (allowTable && /<table[\s>]/i.test(value)) {
-    return renderSafeTable(value);
-  }
   const replacements: string[] = [];
   const protectedText = value.replace(
     mathPattern,
@@ -168,11 +165,25 @@ export function renderRich(value: string, allowTable = false): string {
       return `PDFTWOHTMLMATHTOKEN${index}END`;
     },
   );
-  let rendered = markdown.render(protectedText);
+  let rendered = inline ? markdown.renderInline(protectedText) : markdown.render(protectedText);
   replacements.forEach((replacement, index) => {
     rendered = rendered.replace(`PDFTWOHTMLMATHTOKEN${index}END`, replacement);
   });
   return DOMPurify.sanitize(rendered);
+}
+
+export function renderRich(value: string, allowTable = false): string {
+  if (allowTable && /<table[\s>]/i.test(value)) return renderSafeTable(value);
+  return renderMarkdown(value);
+}
+
+export function renderAlgorithm(value: string): string {
+  return value.split(/\r?\n/u).map((line) => {
+    const leading = /^[ \t]*/u.exec(line)?.[0] ?? "";
+    const indent = [...leading].reduce((width, character) => character === "\t" ? width + 4 - width % 4 : width + 1, 0);
+    const rendered = renderMarkdown(line.slice(leading.length), true);
+    return `<div class="algorithm-line" style="padding-inline-start: ${indent}ch">${rendered || "<br>"}</div>`;
+  }).join("\n");
 }
 
 export function renderEquation(value: string): string {

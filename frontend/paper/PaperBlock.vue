@@ -3,7 +3,7 @@
 // Copyright (c) 2026 sudaoer；MIT 许可全文见 ./LICENSE.pdf2html。
 import { computed } from "vue";
 import AnchoredText from "./AnchoredText.vue";
-import { renderEquation, renderRich } from "./rendering";
+import { renderAlgorithm, renderEquation, renderRich } from "./rendering";
 import type { DocumentBlock, Language, ReaderMode, TargetField } from "./types";
 
 const props = defineProps<{
@@ -71,6 +71,10 @@ const blockLanguage = computed<Language>(() => props.block.kind === "equation" |
     <div v-else-if="block.kind === 'code'" class="code-scroll">
       <pre data-anchor-region :data-block-id="block.id" data-field="source" data-language="en"><code>{{ block.source }}</code></pre>
     </div>
+    <div v-else-if="block.kind === 'algorithm'" class="algorithm-text">
+      <p v-if="mode === 'zh-CN' && !translated('source', 'zh-CN')" class="translation-missing" data-anchor-ignore>本段暂无译文</p>
+      <AnchoredText v-for="language in languages" :key="language" :block-id="block.id" field="source" :language="language" :visible="visible(language) && !!translated('source', language)" :html="renderAlgorithm(translated('source', language))" />
+    </div>
     <AnchoredText v-else-if="block.kind === 'reference'" :block-id="block.id" field="source" language="en" :html="renderRich(block.source)" />
     <template v-else>
       <p v-if="mode === 'zh-CN' && !translated('source', 'zh-CN')" class="translation-missing" data-anchor-ignore>本段暂无译文</p>
@@ -86,8 +90,15 @@ const blockLanguage = computed<Language>(() => props.block.kind === "equation" |
     </div>
     <div class="block-tools" data-anchor-ignore>
       <span class="page-marker">{{ pages }}</span>
-      <button v-if="figure || ['table', 'equation'].includes(block.kind)" type="button" @click="emit('annotate', block.id, 'source', blockLanguage)">整块批注</button>
+      <button v-if="figure || ['table', 'equation', 'algorithm'].includes(block.kind)" type="button" @click="emit('annotate', block.id, 'source', blockLanguage)">整块批注</button>
       <button v-if="annotationCount" type="button" class="annotation-count" @click="emit('showAnnotations', block.id)">{{ annotationCount }} 条批注</button>
     </div>
   </section>
 </template>
+
+<style scoped>
+.algorithm-text { max-width: 100%; overflow-x: auto; border-block: 1px solid var(--line); padding-block: .6em; }
+.algorithm-text :deep(.anchor-text + .anchor-text) { margin-top: .8em; }
+.algorithm-text :deep(.algorithm-line) { min-height: 1.6em; overflow-wrap: anywhere; }
+.algorithm-text :deep(.katex) { white-space: nowrap; }
+</style>

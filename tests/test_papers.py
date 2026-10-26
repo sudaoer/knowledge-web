@@ -10,6 +10,7 @@ from typing import Literal
 import httpx
 import pytest
 from fastapi import HTTPException
+from markdown_it import MarkdownIt
 
 from knowledge_web import papers
 from knowledge_web.paper_models import (
@@ -24,7 +25,11 @@ from knowledge_web.paper_models import (
     SourceReference,
 )
 from knowledge_web.papers import PaperStore, file_url_to_path
-from knowledge_web.vendor_paper import canonical_json_bytes, render_bundle_markdown
+from knowledge_web.vendor_paper import (
+    canonical_json_bytes,
+    render_algorithm_markdown,
+    render_bundle_markdown,
+)
 
 PDF_BYTES = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
 def _png_chunk(kind: bytes, data: bytes) -> bytes:
@@ -120,6 +125,69 @@ def test_complete_bundle_and_registered_assets(tmp_path: Path) -> None:
         with pytest.raises(HTTPException) as exc:
             store.asset(bundle.paper_id, name)
         assert exc.value.status_code == 404
+
+
+def test_algorithm_bundle_renders_translated_steps_and_preserves_math(tmp_path: Path) -> None:
+    directory, bundle = write_bundle_fixture(tmp_path)
+    source = "Algorithm 1\nfor $t=1$ do\n    Update $x_t$\nend for"
+    target = "算法 1\n对于 $t=1$ 执行\n    更新 $x_t$\n结束循环"
+    segment = Segment(
+        id="b0037.text", role="algorithm", source=source,
+        source_hash=_sha(source.encode()), protected=["$t=1$", "$x_t$"],
+    )
+    bundle.document.blocks.append(DocumentBlock(
+        id="b0037", kind="algorithm", page=2, source=source, segment_id=segment.id,
+    ))
+    bundle.document.segments.append(segment)
+    bundle.translations.append(BundleTranslation(
+        id=segment.id, source_hash=segment.source_hash, target=target,
+    ))
+    publish_bundle(directory, bundle)
+    store = PaperStore(tmp_path)
+    assert store.get(bundle.paper_id)["bundle_revision"] == bundle.bundle_revision
+    english = (directory / "paper.en.md").read_text()
+    chinese = (directory / "paper.zh-CN.md").read_text()
+    assert '> &nbsp;&nbsp;&nbsp;&nbsp;Update $x_t$\\\n' in english
+    assert '> &nbsp;&nbsp;&nbsp;&nbsp;更新 $x_t$\\\n' in chinese
+    assert '<a id="block-b0037"></a>' in chinese
+    assert 'role="algorithm"' in chinese
+    assert "````text" not in chinese
+    bundle.translations[-1].target = target.replace("$x_t$", "x_t")
+    publish_bundle(directory, bundle)
+    with pytest.raises(HTTPException) as exc:
+        store.get(bundle.paper_id)
+    assert exc.value.status_code == 503
+
+
+def test_algorithm_markdown_preserves_numbering_tabs_and_literal_html() -> None:
+    source = "# Algorithm\n7. Update $x < y$\n> Return\n \t- Keep $x\t+ y$\n<img src=x>\n"
+    rendered = render_algorithm_markdown(source)
+    assert "> \\# Algorithm" in rendered
+    assert "> 7\\. Update $x < y$" in rendered
+    assert "> &gt; Return" in rendered
+    assert "> &nbsp;&nbsp;&nbsp;&nbsp;\\- Keep $x\t+ y$" in rendered
+    assert "&lt;img src=x&gt;" in rendered
+    tokens = MarkdownIt("commonmark", {"html": True}).parse(rendered)
+    assert sum(token.type == "blockquote_open" for token in tokens) == 1
+    assert not any(token.type in {"heading_open", "ordered_list_open", "bullet_list_open", "html_block"} for token in tokens)
+    children = [child for token in tokens for child in (token.children or [])]
+    assert sum(token.type == "hardbreak" for token in children) == 4
+    assert not any(line.endswith((" ", "\t")) for line in rendered.splitlines())
+
+
+def test_algorithm_markdown_keeps_inline_formats_and_escapes_block_delimiters() -> None:
+    source = "**Algorithm 1**\n*Step*\n`value`\n===\n--\n---\n***\n~~~\n"
+    rendered = render_algorithm_markdown(source)
+    assert "> **Algorithm 1**" in rendered
+    assert "> *Step*" in rendered
+    assert "> `value`" in rendered
+    tokens = MarkdownIt("commonmark", {"html": True}).parse(rendered)
+    assert sum(token.type == "blockquote_open" for token in tokens) == 1
+    assert not any(token.type in {"heading_open", "hr", "fence", "code_block"} for token in tokens)
+    children = [child for token in tokens for child in (token.children or [])]
+    assert sum(token.type == "strong_open" for token in children) == 1
+    assert sum(token.type == "em_open" for token in children) == 1
+    assert sum(token.type == "code_inline" for token in children) == 1
 
 
 def test_returned_payload_cannot_modify_cached_snapshot(tmp_path: Path) -> None:

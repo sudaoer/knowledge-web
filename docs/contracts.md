@@ -20,6 +20,11 @@
 - `GET /api/papers/{paper_id}/pdf-status` → `{available,reason?,sha256?}`。
 - `GET /api/papers/{paper_id}/pdf` 提供已验证 PDF 的 Range 响应。
 
+`DocumentBlock.kind="algorithm"` 使用 `source` 保存带换行和缩进的伪代码，并通过
+`segment_id` 关联中文译文。阅读器逐行渲染数学公式，保留原始编号；每种语言各自使用
+一个文字批注区域，也支持整块批注。Markdown 产物使用引用块、硬换行及 `&nbsp;`
+保留算法步骤和缩进。`code` 继续显示字面文本。
+
 ## 批注
 
 `Annotation` 为 `{schema_version:1,id,paper_id,bundle_revision,source:{library_prefix,item_key,attachment_key,sha256},targets:[Target],body,color,created_at,updated_at}`。`color` 为 yellow/green/blue/pink。`Target` 为 `{kind:"text"|"block",block_id,field:"source"|"caption"|"footnote"|"meta.title"|"meta.abstract"|"note",language:"en"|"zh-CN",content_hash,exact,prefix,suffix,start,end}`。范围按 Unicode 码点，文本投影算法版本 `selector_version:1` 放在每个 Target 上。元数据 block_id 使用 meta.title/meta.abstract，注释使用其原 note id。整块目标也携带内容哈希和可读摘录。
