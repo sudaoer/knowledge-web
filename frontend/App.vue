@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, watchEffect } from 'vue';
 import { ApiError, request, type DirectoryEntry, type DocumentItem, type DocumentRecord, type PaperList, type PaperSummary, type ResolveResult, type SearchResult, type Workspace } from './api';
 import PaperReader from './PaperReader.vue';
 import CodeEditor from './editor/CodeEditor.vue';
@@ -7,6 +7,13 @@ import DocumentTree from './editor/DocumentTree.vue';
 import Icon from './editor/Icon.vue';
 import { appendExcerpt, changedLines, initializeTemplate, readDraft, rebaseExcerpt, removeDraft, saveDraft } from './editor/drafts';
 import { renderDocument } from './editor/markdown';
+import AppearanceDialog from './AppearanceDialog.vue';
+import { appearanceKey, applyAppearance, createAppearance } from './appearance';
+
+const appearance = createAppearance();
+provide(appearanceKey, appearance);
+watchEffect(() => applyAppearance(appearance.settings.value));
+const appearanceOpen = ref(false);
 
 interface Route { kind: 'home' | 'library' | 'document' | 'paper' | 'directory'; path?: string; paperId?: string; language?: string; annotationId?: string; anchor?: string; from?: string }
 interface ResourceView { name: string; url: string; type: 'text' | 'image' | 'other'; content: string }
@@ -435,6 +442,7 @@ async function login(): Promise<void> {
 }
 
 function onKeydown(event: KeyboardEvent): void {
+  if (appearanceOpen.value) return;
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); void saveDocument(); }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openSearch(); }
   if (event.key === 'Escape' && !loginOpen.value) { searchOpen.value = false; newOpen.value = false; insertOpen.value = false; conflictOpen.value = false; resourceView.value = null; }
@@ -491,6 +499,7 @@ onBeforeUnmount(() => {
           </template>
           <button v-else class="button quiet compact" @click="openCreate"><Icon name="plus" :size="17" />新建条目</button>
           <button v-if="!sidebarOpen" class="icon-button" title="搜索所有内容" aria-label="搜索所有内容" @click="openSearch"><Icon name="search" /></button>
+          <button class="icon-button" title="个性化" aria-label="个性化" @click="appearanceOpen = true"><Icon name="palette" /></button>
         </div>
       </header>
 
@@ -530,6 +539,7 @@ onBeforeUnmount(() => {
       <section v-else-if="route.kind === 'directory'" class="directory-view scroll-view"><div class="page-heading"><div><div class="eyebrow">目录浏览</div><h1><Icon name="folder" :size="28" />{{ route.path }}</h1><p>打开子目录、知识文档和授权资源。</p></div></div><div class="directory-list"><button v-for="entry in directoryEntries" :key="entry.path" @click="followLink(entry.path, route.from)"><Icon :name="entry.is_dir ? 'folder' : 'file'" :size="21" /><span>{{ entry.name }}</span><Icon name="chevron" :size="16" /></button><p v-if="!directoryEntries.length && !loading">此目录中没有可显示的文件。</p></div></section>
     </main>
 
+    <AppearanceDialog v-if="appearanceOpen" @close="appearanceOpen = false" />
     <div v-if="notice" class="toast" role="status"><Icon name="check" :size="17" />{{ notice }}<button class="icon-button" aria-label="关闭提示" @click="notice = ''"><Icon name="close" :size="14" /></button></div>
 
     <div v-if="searchOpen" class="modal-backdrop search-backdrop" @click.self="searchOpen = false"><section class="dialog search-dialog" role="dialog" aria-modal="true" aria-labelledby="search-title"><div class="search-input-row"><Icon name="search" :size="22" /><label id="search-title" class="sr-only" for="unified-search">搜索知识、论文与批注</label><input id="unified-search" ref="searchInput" v-model="searchQuery" placeholder="搜索知识、论文与批注…" autocomplete="off" /><button class="icon-button" aria-label="关闭搜索" @click="searchOpen = false"><Icon name="close" :size="20" /></button></div><div class="search-results"><p v-if="searching" class="search-hint">正在搜索…</p><p v-else-if="searchError" class="form-error">{{ searchError }}</p><template v-else-if="searchResults.length"><button v-for="(item, index) in searchResults" :key="`${item.kind}-${index}`" class="search-result" @click="chooseSearchResult(item)"><Icon :name="item.kind === 'paper' ? 'book' : item.kind === 'annotation' ? 'quote' : 'file'" :size="20" /><span><span class="search-result-kind">{{ { document: '知识文档', paper: '论文正文', annotation: '阅读批注' }[item.kind] }}</span><strong>{{ item.title }}</strong><small>{{ item.excerpt }}</small></span><Icon name="arrow" :size="16" /></button></template><div v-else class="empty-state"><Icon name="search" :size="28" /><p>{{ searchQuery ? '没有找到匹配内容。试试不同的关键词。' : '在同一个地方寻找知识、论文和阅读批注。' }}</p></div></div><div class="dialog-footnote"><span>支持中文和英文全文检索</span><span><kbd>Esc</kbd> 关闭</span></div></section></div>

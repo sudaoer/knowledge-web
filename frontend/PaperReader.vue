@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { ApiError, request } from "./api";
+import { useAppearance } from "./appearance";
 import AnchoredText from "./paper/AnchoredText.vue";
 import PaperBlock from "./paper/PaperBlock.vue";
 import { collectRegions, makeTarget, rangeForTarget, regionVisible, resolveAnnotation, targetsFromRange, uuid, type Region, type TargetResolution } from "./paper/anchors";
@@ -29,7 +30,11 @@ const message = ref("");
 const pdfStatus = ref<PdfStatus | null>(null);
 const view = ref<"html" | "pdf">("html");
 const mode = ref<ReaderMode>("bilingual");
-const fontSize = ref(17);
+const { settings: appearance, setFontSize } = useAppearance();
+const fontSize = computed({
+  get: () => appearance.value.readingFontSize,
+  set: (value: number) => setFontSize("readingFontSize", value),
+});
 const outlineOpen = ref(window.innerWidth >= 1500);
 const annotationsOpen = ref(true);
 const languageFilter = ref<Language | "all">("all");
@@ -119,11 +124,10 @@ async function load(): Promise<void> {
   pdfStatus.value = pdfResult.status === "fulfilled" ? pdfResult.value : { available: false, reason: errorText(pdfResult.reason) };
   mode.value = ["en", "zh-CN", "bilingual"].includes(props.initialLanguage ?? "") ? props.initialLanguage as ReaderMode : "bilingual";
   view.value = "html";
-  let saved: { mode?: ReaderMode; block?: string; offset?: number; view?: "html" | "pdf"; fontSize?: number } = {};
+  let saved: { mode?: ReaderMode; block?: string; offset?: number; view?: "html" | "pdf" } = {};
   try {
     saved = JSON.parse(localStorage.getItem(positionKey.value) || "{}");
     if (!props.initialLanguage && ["en", "zh-CN", "bilingual"].includes(saved.mode ?? "")) mode.value = saved.mode!;
-    if (saved.fontSize && saved.fontSize >= 15 && saved.fontSize <= 23) fontSize.value = saved.fontSize;
     if (saved.view === "pdf" && !props.annotationId && !location.hash) view.value = "pdf";
     const restored = JSON.parse(localStorage.getItem(draftKey.value) || "null") as Draft | null;
     if (restored?.annotation?.schema_version === 1 && Array.isArray(restored.annotation.targets)) { draft.value = restored; message.value = "已恢复尚未保存的批注草稿。"; }
@@ -319,7 +323,7 @@ function currentPosition(): { block: string; offset: number } {
 
 function savePosition(): void {
   if (!bundle.value || loading.value || !positionKey.value) return;
-  try { localStorage.setItem(positionKey.value, JSON.stringify({ ...currentPosition(), mode: mode.value, view: view.value, fontSize: fontSize.value })); } catch { /* 存储空间不足不影响阅读。 */ }
+  try { localStorage.setItem(positionKey.value, JSON.stringify({ ...currentPosition(), mode: mode.value, view: view.value })); } catch { /* 存储空间不足不影响阅读。 */ }
 }
 
 function onScroll(): void {
@@ -359,14 +363,14 @@ onBeforeUnmount(() => { savePosition(); saveDraft(); unmounted = true; generatio
       <header class="reader-toolbar">
         <div class="toolbar-left"><button type="button" class="quiet-button" :aria-pressed="outlineOpen" @click="toggleOutline">☷ 目录</button><span class="reading-progress">{{ view === 'html' ? `原文第 ${currentPage} 页 · ${progress}%` : '原 PDF' }}</span></div>
         <div class="reader-modes" aria-label="阅读语言"><button v-for="item in [{ value: 'zh-CN', label: '中文' }, { value: 'en', label: '英文' }, { value: 'bilingual', label: '双语' }]" :key="item.value" type="button" :aria-pressed="view === 'html' && mode === item.value" @click="mode = item.value as ReaderMode; view = 'html'">{{ item.label }}</button><button type="button" :aria-pressed="view === 'pdf'" @click="view = 'pdf'">原 PDF</button></div>
-        <div class="toolbar-right"><button type="button" class="quiet-button size-button" aria-label="减小字号" :disabled="fontSize <= 15 || view !== 'html'" @click="fontSize--">A−</button><button type="button" class="quiet-button size-button" aria-label="增大字号" :disabled="fontSize >= 23 || view !== 'html'" @click="fontSize++">A+</button><button type="button" class="quiet-button" :aria-pressed="annotationsOpen" @click="annotationsOpen ? annotationsOpen = false : openAnnotations()">批注 <span class="count-pill">{{ records.length }}</span></button></div>
+        <div class="toolbar-right"><button type="button" class="quiet-button size-button" aria-label="减小字号" :disabled="fontSize <= 12 || view !== 'html'" @click="fontSize--">A−</button><button type="button" class="quiet-button size-button" aria-label="增大字号" :disabled="fontSize >= 28 || view !== 'html'" @click="fontSize++">A+</button><button type="button" class="quiet-button" :aria-pressed="annotationsOpen" @click="annotationsOpen ? annotationsOpen = false : openAnnotations()">批注 <span class="count-pill">{{ records.length }}</span></button></div>
       </header>
       <div class="paper-layout">
         <aside v-if="outlineOpen && view === 'html'" class="paper-outline" aria-label="论文目录"><div class="aside-title">本篇目录</div><button type="button" @click="goToBlock('meta.title')">论文信息</button><button v-if="bundle.document.metadata.abstract" type="button" @click="goToBlock('meta.abstract')">摘要</button><button v-for="block in toc" :key="block.id" type="button" :class="{ 'outline-child': block.level > 2 }" @click="goToBlock(block.id)">{{ mode === 'en' ? block.source : translations[block.segment_id] || block.source }}</button></aside>
         <div class="paper-content">
           <div v-if="view === 'pdf'" class="pdf-pane"><PdfViewer v-if="pdfStatus?.available" :paper-id="paperId" :source-hash="bundle.document.source.sha256" /><div v-else class="reader-state"><h2>原 PDF 暂不可用</h2><p>{{ pdfStatus?.reason || '未找到与论文来源哈希一致的 PDF 文件。' }}</p><button type="button" @click="view = 'html'">继续阅读正文</button></div></div>
           <div v-show="view === 'html'" ref="scroller" class="paper-scroll" @scroll.passive="onScroll">
-            <div ref="canvas" class="paper-canvas" :style="{ '--reader-size': `${fontSize}px` }">
+            <div ref="canvas" class="paper-canvas" :style="{ '--reading-font-size': `${fontSize}px` }">
               <article ref="article" class="paper-article" :class="`mode-${mode}`" @pointerup="captureSelection" @keyup.shift="captureSelection" @click="onArticleClick" @load.capture="scheduleHighlights">
                 <header id="meta.title" class="paper-hero" data-paper-block="meta.title"><p class="paper-eyebrow" data-anchor-ignore>论文阅读 <span>·</span> {{ bundle.document.metadata.date || '未标日期' }}</p><h1><AnchoredText block-id="meta.title" field="meta.title" language="zh-CN" :visible="visible('zh-CN') && !!translations['meta.title']" :html="renderRich(translations['meta.title'] || '')" /><AnchoredText block-id="meta.title" field="meta.title" language="en" :visible="visible('en') || !translations['meta.title']" :html="renderRich(bundle.document.metadata.title)" /></h1><p class="paper-authors">{{ [...new Set(bundle.document.metadata.creators)].join(' · ') }}</p><div class="paper-meta"><span v-if="bundle.document.metadata.publication">{{ bundle.document.metadata.publication }}</span><a v-if="bundle.document.metadata.doi" :href="`https://doi.org/${bundle.document.metadata.doi}`">DOI {{ bundle.document.metadata.doi }} ↗</a></div></header>
                 <div v-for="note in bundle.document.front_matter_notes" :id="blockAnchor(note.id)" :key="note.id" :data-paper-block="note.id" class="paper-note"><sup data-anchor-ignore>{{ note.marker }}</sup><AnchoredText v-for="language in languages" :key="language" :block-id="note.id" field="note" :language="language" :visible="visible(language)" :html="renderRich(language === 'en' ? note.source : translations[note.segment_id] || '')" /></div>
@@ -396,80 +400,81 @@ onBeforeUnmount(() => { savePosition(); saveDraft(); unmounted = true; generatio
 </template>
 
 <style scoped>
-.paper-reader { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden; background: #f5f3ed; color: #29352e; --paper-green: #2e5744; --paper-line: #e2e3d9; font-family: Inter, "Noto Sans SC", "Microsoft YaHei", sans-serif; }
+.paper-reader { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden; background: var(--surface-alt); color: var(--ink); font-family: Inter, "Noto Sans SC", "Microsoft YaHei", sans-serif; --highlight-blend: multiply; --annotation-yellow-ink: #8b805b; --annotation-green-ink: #758468; --annotation-blue-ink: #708394; --annotation-pink-ink: #997b83; }
+:global([data-color-scheme="dark"] .paper-reader) { --highlight-blend: screen; --annotation-yellow-ink: #e4cf83; --annotation-green-ink: #b3d5a6; --annotation-blue-ink: #b0d1e9; --annotation-pink-ink: #e4b8c4; }
 .paper-reader button, .paper-reader input, .paper-reader select, .paper-reader textarea { font: inherit; }
 .paper-reader button { cursor: pointer; }
 .paper-reader button:disabled { cursor: default; opacity: .45; }
-.paper-reader button:focus-visible, .paper-reader select:focus-visible, .paper-reader textarea:focus-visible { outline: 2px solid #41755c; outline-offset: 3px; }
-.reader-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem; min-height: 64px; padding: .7rem 1.2rem; border-bottom: 1px solid var(--paper-line); background: #fbfaf6; font-size: 12px; flex-shrink: 0; }
+.paper-reader button:focus-visible, .paper-reader select:focus-visible, .paper-reader textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.reader-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem; min-height: 64px; padding: .7rem 1.2rem; border-bottom: 1px solid var(--line); background: var(--surface); font-size: 12px; flex-shrink: 0; }
 .toolbar-left, .toolbar-right { display: flex; align-items: center; gap: .55rem; }
-.reading-progress { color: #8b9085; white-space: nowrap; }
-.reader-modes { display: flex; padding: 3px; background: #eaece4; border-radius: 7px; }
-.reader-modes button { border: none; color: #69776a; background: transparent; padding: 7px 11px; border-radius: 5px; }
-.reader-modes button[aria-pressed="true"] { background: #fffef9; color: var(--paper-green); box-shadow: 0 1px 4px #1d352517; }
-.quiet-button { border: 0; background: transparent; color: #566557; padding: .4rem; border-radius: 4px; }
-.quiet-button:hover { background: #e9ede5; }
-.count-pill { border-radius: 12px; padding: 1px 5px; background: #e5eadd; color: #53624d; margin-left: 3px; }
+.reading-progress { color: var(--muted); white-space: nowrap; }
+.reader-modes { display: flex; padding: 3px; background: var(--soft); border-radius: 7px; }
+.reader-modes button { border: none; color: var(--muted); background: transparent; padding: 7px 11px; border-radius: 5px; }
+.reader-modes button[aria-pressed="true"] { background: var(--surface); color: var(--accent); box-shadow: 0 1px 4px var(--shadow); }
+.quiet-button { border: 0; background: transparent; color: var(--ink); padding: .4rem; border-radius: 4px; }
+.quiet-button:hover { background: var(--hover); }
+.count-pill { border-radius: 12px; padding: 1px 5px; background: var(--selected); color: var(--accent); margin-left: 3px; }
 .paper-layout { display: flex; flex: 1; min-height: 0; }
 .paper-content { flex: 1; min-width: 0; min-height: 0; }
 .paper-scroll { height: 100%; overflow-y: auto; overflow-x: hidden; scroll-behavior: auto; }
-.paper-canvas { position: relative; width: min(100%, 920px); margin: 0 auto; min-height: 100%; background: #fffefb; box-shadow: 0 0 22px #39443105; }
-.paper-article { position: relative; padding: 50px clamp(24px, 5vw, 68px) 32px; font-size: var(--reader-size, 17px); line-height: 1.9; overflow-wrap: anywhere; }
-.paper-outline { width: 180px; flex: 0 0 180px; padding: 28px 14px 30px 20px; overflow-y: auto; border-right: 1px solid var(--paper-line); background: #f8f7f1; font-size: 12px; }
-.aside-title { font-weight: 600; color: #81907e; letter-spacing: .08em; margin: 0 0 18px 7px; font-size: 11px; }
-.paper-outline button { display: block; width: 100%; background: none; border: 0; text-align: left; padding: 8px 7px; line-height: 1.65; color: #687766; border-radius: 5px; }
-.paper-outline button:hover { background: #eaf0e5; color: var(--paper-green); }
-.paper-outline .outline-child { padding-left: 18px; font-size: 11px; color: #929b8c; }
-.paper-eyebrow { color: #8a957e; text-transform: uppercase; font: 11px/1.5 sans-serif; letter-spacing: .12em; margin: 0 0 21px; }
+.paper-canvas { position: relative; width: min(100%, 920px); margin: 0 auto; min-height: 100%; background: var(--surface); box-shadow: 0 0 22px var(--shadow); }
+.paper-article { position: relative; padding: 50px clamp(24px, 5vw, 68px) 32px; font-size: var(--reading-font-size, 17px); line-height: 1.9; overflow-wrap: anywhere; }
+.paper-outline { width: 180px; flex: 0 0 180px; padding: 28px 14px 30px 20px; overflow-y: auto; border-right: 1px solid var(--line); background: var(--sidebar); font-size: 12px; }
+.aside-title { font-weight: 600; color: var(--muted); letter-spacing: .08em; margin: 0 0 18px 7px; font-size: 11px; }
+.paper-outline button { display: block; width: 100%; background: none; border: 0; text-align: left; padding: 8px 7px; line-height: 1.65; color: var(--muted); border-radius: 5px; }
+.paper-outline button:hover { background: var(--hover); color: var(--accent); }
+.paper-outline .outline-child { padding-left: 18px; font-size: 11px; color: var(--faint); }
+.paper-eyebrow { color: var(--muted); text-transform: uppercase; font: 11px/1.5 sans-serif; letter-spacing: .12em; margin: 0 0 21px; }
 .paper-eyebrow span { padding: 0 6px; }
-.paper-hero h1 { margin: 0; color: #233d30; font-family: Georgia, "Noto Serif SC", "Songti SC", SimSun, serif; font-size: 1.7em; line-height: 1.55; font-weight: 600; }
+.paper-hero h1 { margin: 0; color: var(--ink); font-family: Georgia, "Noto Serif SC", "Songti SC", SimSun, serif; font-size: 1.7em; line-height: 1.55; font-weight: 600; }
 .paper-hero h1 :deep(p) { margin: 0 0 .5em; }
-.mode-bilingual .paper-hero h1 :deep(.text-en) { font-size: .64em; font-weight: 400; color: #7e8779; line-height: 1.65; }
-.paper-authors { color: #7b8878; font-size: 12px; line-height: 1.9; margin: 22px 0 9px; }
-.paper-meta { display: flex; gap: 4px 16px; flex-wrap: wrap; color: #98a08f; font-size: 11px; padding-bottom: 30px; border-bottom: 1px solid #e4e7db; }
-.paper-meta a { color: #7b8c73; text-decoration: none; }
-.paper-abstract { margin: 30px 0 38px; padding: 0 0 20px; border-bottom: 1px solid #e5e8dd; }
-.paper-abstract > h2 { font-size: 15px; margin: 0 0 16px; font-weight: 600; color: #36573c; }
-.paper-abstract > h2 span { font: 10px/1.4 sans-serif; color: #9aa28f; letter-spacing: .04em; margin-left: 10px; }
+.mode-bilingual .paper-hero h1 :deep(.text-en) { font-size: .64em; font-weight: 400; color: var(--muted); line-height: 1.65; }
+.paper-authors { color: var(--muted); font-size: 12px; line-height: 1.9; margin: 22px 0 9px; }
+.paper-meta { display: flex; gap: 4px 16px; flex-wrap: wrap; color: var(--faint); font-size: 11px; padding-bottom: 30px; border-bottom: 1px solid var(--line); }
+.paper-meta a { color: var(--accent); text-decoration: none; }
+.paper-abstract { margin: 30px 0 38px; padding: 0 0 20px; border-bottom: 1px solid var(--line); }
+.paper-abstract > h2 { font-size: .88em; margin: 0 0 16px; font-weight: 600; color: var(--ink); }
+.paper-abstract > h2 span { font: 10px/1.4 sans-serif; color: var(--faint); letter-spacing: .04em; margin-left: 10px; }
 .paper-article :deep(.text-en) { font-family: Georgia, "Times New Roman", serif; }
 .paper-article :deep(.text-zh) { font-family: "Noto Serif SC", "Songti SC", SimSun, serif; }
 .paper-article :deep(.anchor-text p) { margin: 0 0 .8em; }
-.mode-bilingual :deep(.text-en) { color: #859080; font-size: .88em; line-height: 1.8; }
+.mode-bilingual :deep(.text-en) { color: var(--muted); font-size: .88em; line-height: 1.8; }
 .paper-article :deep(.paper-block) { position: relative; margin: 0 0 25px; }
 .paper-article :deep(.heading-pair) { padding-top: 20px; margin: 0 0 20px; }
-.paper-article :deep(.heading-pair h2), .paper-article :deep(.heading-pair h3), .paper-article :deep(.heading-pair h4), .paper-article :deep(.heading-pair h5), .paper-article :deep(.heading-pair h6) { color: #304b37; font-weight: 600; font-size: 1.22em; line-height: 1.7; margin: 0; }
+.paper-article :deep(.heading-pair h2), .paper-article :deep(.heading-pair h3), .paper-article :deep(.heading-pair h4), .paper-article :deep(.heading-pair h5), .paper-article :deep(.heading-pair h6) { color: var(--ink); font-weight: 600; font-size: 1.22em; line-height: 1.7; margin: 0; }
 .paper-article :deep(.heading-pair h3) { font-size: 1.1em; }
 .paper-article :deep(.heading-pair h4), .paper-article :deep(.heading-pair h5), .paper-article :deep(.heading-pair h6) { font-size: 1em; }
 .paper-article :deep(.heading-pair .anchor-text p) { margin: 0; }
 .paper-article :deep(.heading-pair .text-en) { font-family: Georgia, serif; font-size: .8em; font-weight: 400; }
 .mode-en :deep(.heading-pair .text-en) { font-size: 1em; font-weight: 600; }
 .paper-article :deep(.block-tools) { display: flex; justify-content: flex-end; align-items: center; gap: .65rem; font: 10px/1.6 sans-serif; margin-top: 5px; user-select: none; }
-.paper-article :deep(.block-tools button), .meta-annotation-count { border: none; border-radius: 3px; background: #eff1e8; color: #758169; padding: 3px 6px; cursor: pointer; font-size: 10px; }
-.paper-article :deep(.page-marker) { color: #abb09f; }
-.paper-article :deep(.block-tools .annotation-count), .meta-annotation-count { background: #f4edcf; color: #8b7639; }
+.paper-article :deep(.block-tools button), .meta-annotation-count { border: none; border-radius: 3px; background: var(--soft); color: var(--muted); padding: 3px 6px; cursor: pointer; font-size: 10px; }
+.paper-article :deep(.page-marker) { color: var(--faint); }
+.paper-article :deep(.block-tools .annotation-count), .meta-annotation-count { background: var(--warning-bg); color: var(--warning); }
 .paper-article :deep(.figure-members) { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; }
 .paper-article :deep(.figure-members.layout-column) { flex-direction: column; align-items: center; }
 .paper-article :deep(.figure-member) { flex: 1 1 180px; max-width: 100%; text-align: center; font: 12px/1.8 Georgia, serif; }
-.paper-article :deep(.figure-open) { border: 1px solid #e8e8df; background: white; padding: 5px; max-width: 100%; cursor: zoom-in; }
+.paper-article :deep(.figure-open) { border: 1px solid var(--line); background: var(--surface); padding: 5px; max-width: 100%; cursor: zoom-in; }
 .paper-article :deep(.figure-open img) { display: block; width: auto; max-width: 100%; max-height: 680px; object-fit: contain; margin: 0 auto; }
 .paper-article :deep(.figure-identity) { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 .paper-article :deep(.block-caption) { margin: 12px 0; font-size: .88em; line-height: 1.8; }
-.paper-article :deep(.block-footnote), .paper-note { font-size: .78em; color: #818c7c; }
+.paper-article :deep(.block-footnote), .paper-note { font-size: .78em; color: var(--muted); }
 .paper-article :deep(.table-scroll), .paper-article :deep(.equation-scroll), .paper-article :deep(.code-scroll) { max-width: 100%; overflow-x: auto; padding: 5px 0; }
 .paper-article :deep(table) { width: 100%; border-collapse: collapse; font-size: .82em; margin-bottom: 14px; white-space: normal; }
-.paper-article :deep(th), .paper-article :deep(td) { border-bottom: 1px solid #dfe5d6; padding: 7px 10px; text-align: left; min-width: 4em; }
-.paper-article :deep(th) { background: #eff2e9; color: #4e6546; }
-.paper-article :deep(pre) { padding: 14px; background: #f2f4ec; border-radius: 4px; font-size: .8em; }
+.paper-article :deep(th), .paper-article :deep(td) { border-bottom: 1px solid var(--line); padding: 7px 10px; text-align: left; min-width: 4em; }
+.paper-article :deep(th) { background: var(--soft); color: var(--ink); }
+.paper-article :deep(pre) { padding: 14px; background: var(--soft); border-radius: 4px; font-size: .8em; }
 .paper-article :deep(.katex-display) { overflow-x: auto; overflow-y: hidden; padding: .25em 0; margin: .7em 0; }
-.paper-article :deep(.katex) { color: #45533f; font-size: 1.08em; }
-.paper-article :deep(.translation-missing) { font-size: 12px; color: #9c9d8c; }
+.paper-article :deep(.katex) { color: var(--ink); font-size: 1.08em; }
+.paper-article :deep(.translation-missing) { font-size: 12px; color: var(--faint); }
 .paper-note { margin: 18px 0; position: relative; }
-.paper-note sup { color: #87957c; }
-.note-page { font-size: 10px; color: #9fa794; }
+.paper-note sup { color: var(--muted); }
+.note-page { font-size: 10px; color: var(--faint); }
 .paper-endnotes > h2 { font-size: 1.1em; }
-.paper-end { display: flex; justify-content: space-between; padding: 30px 0 10px; border-top: 1px solid #e2e6d8; color: #a1aa96; font-size: 11px; }
-.paper-end button { background: none; border: 0; color: #7d8f71; }
-.highlight-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; mix-blend-mode: multiply; }
+.paper-end { display: flex; justify-content: space-between; padding: 30px 0 10px; border-top: 1px solid var(--line); color: var(--faint); font-size: 11px; }
+.paper-end button { background: none; border: 0; color: var(--accent); }
+.highlight-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; mix-blend-mode: var(--highlight-blend); }
 .highlight-layer span { position: absolute; border-radius: 2px; }
 .highlight-yellow { background: #f4dc6260; }
 .highlight-green { background: #9cc89160; }
@@ -477,34 +482,34 @@ onBeforeUnmount(() => { savePosition(); saveDraft(); unmounted = true; generatio
 .highlight-pink { background: #e4a2b260; }
 .highlight-layer .block-highlight { background: transparent; border: 2px solid #d1bc5b; border-radius: 5px; }
 .highlight-layer .block-highlight.highlight-green { border-color: #87b17b; }.highlight-layer .block-highlight.highlight-blue { border-color: #7faacc; }.highlight-layer .block-highlight.highlight-pink { border-color: #cf90a0; }
-.highlight-layer .selected-highlight { box-shadow: 0 1px 0 #53744780; }
-.annotation-sidebar { flex: 0 0 280px; width: 280px; display: flex; flex-direction: column; padding: 0 18px 20px; border-left: 1px solid var(--paper-line); background: #fbfaf5; overflow-y: auto; font-size: 12px; }
+.highlight-layer .selected-highlight { box-shadow: 0 1px 0 var(--focus); }
+.annotation-sidebar { flex: 0 0 280px; width: 280px; display: flex; flex-direction: column; padding: 0 18px 20px; border-left: 1px solid var(--line); background: var(--surface); overflow-y: auto; font-size: 12px; }
 .annotation-header { display: flex; justify-content: space-between; align-items: center; padding: 24px 0 18px; }
-.annotation-header h2 { font-size: 13px; font-weight: 600; margin: 0; color: #53684a; }
-.annotation-header h2 span { margin-left: 5px; color: #a2ae96; font-weight: 400; }
+.annotation-header h2 { font-size: 13px; font-weight: 600; margin: 0; color: var(--ink); }
+.annotation-header h2 span { margin-left: 5px; color: var(--faint); font-weight: 400; }
 .annotation-filters { display: flex; gap: 7px; margin: 0 0 16px; }
-.annotation-filters select { border: 1px solid #e0e4d8; border-radius: 5px; padding: 6px 5px; font-size: 11px; color: #7b8970; background: #fffdf8; min-width: 0; flex: 1; }
-.filter-chip { align-self: start; border: 0; border-radius: 4px; background: #e8eedf; padding: 5px 8px; font-size: 11px; color: #6a805a; margin-bottom: 8px; }
+.annotation-filters select { border: 1px solid var(--line); border-radius: 5px; padding: 6px 5px; font-size: 11px; color: var(--muted); background: var(--surface); min-width: 0; flex: 1; }
+.filter-chip { align-self: start; border: 0; border-radius: 4px; background: var(--selected); padding: 5px 8px; font-size: 11px; color: var(--accent); margin-bottom: 8px; }
 .annotation-list { padding-top: 2px; }
-.annotation-empty { padding: 70px 7px 0; text-align: center; color: #9da78f; line-height: 1.9; font-size: 11px; }
-.annotation-empty > span { display: inline-flex; width: 45px; height: 45px; border: 1px solid #e0e6d6; border-radius: 50%; align-items: center; justify-content: center; color: #9eae8e; font: 26px Georgia, serif; }
-.annotation-empty h3 { margin: 16px 0 12px; font-size: 12px; font-weight: 400; color: #75876a; }
-.annotation-empty p { margin: 5px 0; }.empty-filter { color: #94a086; line-height: 1.8; }
-.panel-message { color: #6c845e; font-size: 11px; line-height: 1.8; background: #eff3e9; padding: 9px 10px; border-radius: 4px; margin: 0 0 12px; }
-.panel-error { font-size: 11px; color: #a35442; background: #faf0e9; line-height: 1.8; padding: 10px; margin-bottom: 14px; border-radius: 4px; }
-.panel-error button { display: block; border: none; color: #9b5c3f; text-decoration: underline; padding: 0; margin-top: 5px; background: transparent; }
-.annotation-draft { border: 1px solid #d4dfc9; border-radius: 6px; padding: 13px; margin-bottom: 20px; background: #fffffc; }
-.draft-title { display: flex; justify-content: space-between; color: #507044; font-size: 12px; }.draft-title span { font-size: 10px; color: #91a181; }
-.annotation-draft blockquote { border-left: 2px solid #d8d69d; color: #9b9673; padding-left: 9px; margin: 12px 0; max-height: 105px; overflow: auto; line-height: 1.8; font-size: 11px; overflow-wrap: anywhere; }
-.comment-label { display: block; color: #95a188; font-size: 10px; margin-bottom: 6px; }
-.annotation-draft textarea { display: block; width: 100%; box-sizing: border-box; resize: vertical; min-height: 90px; background: #fafbf6; border: 1px solid #e0e6d8; border-radius: 4px; padding: 9px; color: #596a50; line-height: 1.8; font-size: 12px; }
-.annotation-draft textarea::placeholder { color: #abb49f; }
-.color-picker { display: flex; gap: 8px; margin: 12px 0; padding: 0; border: 0; }.color-picker legend { font-size: 10px; color: #98a28b; margin-bottom: 8px; }.color-picker label { display: grid; place-items: center; position: relative; width: 23px; height: 23px; border: 1px solid transparent; border-radius: 50%; cursor: pointer; }.color-picker label.chosen { border-color: #6f855d; }.color-picker input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; }.color-picker span { width: 15px; height: 15px; border-radius: 50%; }.color-yellow span { background: #e9d47d; }.color-green span { background: #a8c69b; }.color-blue span { background: #9dbdd4; }.color-pink span { background: #dca6b0; }
-.draft-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 13px; }.primary-button { background: #375c43; color: #f5f6ed; border: none; border-radius: 4px; padding: 7px 12px; font-size: 11px; }.draft-hint { margin: 10px 0 0; text-align: right; color: #a6ae9c; font-size: 9px; }
-.annotation-card { position: relative; padding: 13px 0 17px; margin-bottom: 13px; border-bottom: 1px solid #e3e6d9; }.annotation-card.selected { border-radius: 5px; outline: 1px solid #c7d4bb; outline-offset: 7px; }.annotation-card-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; color: #a2ab96; font-size: 10px; margin-bottom: 11px; }.quote-button { text-align: left; display: block; width: 100%; border: none; padding: 0; background: transparent; }.annotation-card blockquote { margin: 0; padding: 1px 0 1px 10px; border-left: 2px solid #d6c371; color: #8b805b; font-family: Georgia, "Noto Serif SC", serif; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 170px; overflow-y: auto; }.card-green blockquote { border-color: #a7be91; color: #758468; }.card-blue blockquote { border-color: #9ab8ce; color: #708394; }.card-pink blockquote { border-color: #d3a1ac; color: #997b83; }
-.annotation-body { color: #69775e; font-size: 12px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; margin: 11px 0; }.annotation-actions { display: flex; flex-wrap: wrap; gap: 11px; padding-top: 9px; }.annotation-actions button { padding: 0; background: transparent; border: none; color: #87977b; font-size: 10px; }.annotation-actions button:first-child { color: #678255; }.annotation-actions button:hover { text-decoration: underline; }
-.orphan-summary, .orphan-label, .orphan-reason { color: #a08b55; font-size: 10px; line-height: 1.8; }.orphan-summary { margin: 0 0 12px; }.orphan-reason { margin: 9px 0 0; }.relocated-label { color: #869c78; }.delete-confirm { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 10px; color: #a77964; padding: 12px 0 0; }.delete-confirm button { border: 0; padding: 3px 5px; background: #f5ece6; color: #9c6751; }
-.reader-state { display: flex; flex: 1; flex-direction: column; justify-content: center; align-items: center; padding: 2rem; text-align: center; line-height: 1.9; color: #89957d; }.reader-state h2 { color: #4d6742; font-size: 18px; }.reader-state button { border: 1px solid #cbd7bd; border-radius: 5px; background: #fcfcf7; padding: 9px 15px; color: #698253; }.loading-mark { display: grid; place-items: center; width: 50px; height: 60px; border: 1px solid #ced7c0; border-radius: 3px 7px 7px 3px; font-family: SimSun, serif; color: #708761; }.pdf-pane { height: 100%; display: flex; flex-direction: column; min-height: 0; }
-.paper-image-dialog { position: fixed; inset: 0; z-index: 100; background: #16211be8; display: flex; align-items: center; justify-content: center; padding: 45px; }.paper-image-dialog img { max-width: 100%; max-height: 100%; object-fit: contain; }.paper-image-dialog button { position: absolute; right: 22px; top: 15px; border: none; background: transparent; color: white; font-size: 30px; }
+.annotation-empty { padding: 70px 7px 0; text-align: center; color: var(--muted); line-height: 1.9; font-size: 11px; }
+.annotation-empty > span { display: inline-flex; width: 45px; height: 45px; border: 1px solid var(--line); border-radius: 50%; align-items: center; justify-content: center; color: var(--faint); font: 26px Georgia, serif; }
+.annotation-empty h3 { margin: 16px 0 12px; font-size: 12px; font-weight: 400; color: var(--muted); }
+.annotation-empty p { margin: 5px 0; }.empty-filter { color: var(--muted); line-height: 1.8; }
+.panel-message { color: var(--success); font-size: 11px; line-height: 1.8; background: var(--soft); padding: 9px 10px; border-radius: 4px; margin: 0 0 12px; }
+.panel-error { font-size: 11px; color: var(--danger); background: var(--danger-bg); line-height: 1.8; padding: 10px; margin-bottom: 14px; border-radius: 4px; }
+.panel-error button { display: block; border: none; color: var(--danger); text-decoration: underline; padding: 0; margin-top: 5px; background: transparent; }
+.annotation-draft { border: 1px solid var(--line); border-radius: 6px; padding: 13px; margin-bottom: 20px; background: var(--surface); }
+.draft-title { display: flex; justify-content: space-between; color: var(--ink); font-size: 12px; }.draft-title span { font-size: 10px; color: var(--muted); }
+.annotation-draft blockquote { border-left: 2px solid var(--warning); color: var(--warning); padding-left: 9px; margin: 12px 0; max-height: 105px; overflow: auto; line-height: 1.8; font-size: 11px; overflow-wrap: anywhere; }
+.comment-label { display: block; color: var(--muted); font-size: 10px; margin-bottom: 6px; }
+.annotation-draft textarea { display: block; width: 100%; box-sizing: border-box; resize: vertical; min-height: 90px; background: var(--surface-alt); border: 1px solid var(--line); border-radius: 4px; padding: 9px; color: var(--ink); line-height: 1.8; font-size: 12px; }
+.annotation-draft textarea::placeholder { color: var(--faint); }
+.color-picker { display: flex; gap: 8px; margin: 12px 0; padding: 0; border: 0; }.color-picker legend { font-size: 10px; color: var(--muted); margin-bottom: 8px; }.color-picker label { display: grid; place-items: center; position: relative; width: 23px; height: 23px; border: 1px solid transparent; border-radius: 50%; cursor: pointer; }.color-picker label.chosen { border-color: var(--accent); }.color-picker input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; }.color-picker span { width: 15px; height: 15px; border-radius: 50%; }.color-yellow span { background: #e9d47d; }.color-green span { background: #a8c69b; }.color-blue span { background: #9dbdd4; }.color-pink span { background: #dca6b0; }
+.draft-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 13px; }.primary-button { background: var(--accent); color: var(--on-accent); border: none; border-radius: 4px; padding: 7px 12px; font-size: 11px; }.draft-hint { margin: 10px 0 0; text-align: right; color: var(--faint); font-size: 9px; }
+.annotation-card { position: relative; padding: 13px 0 17px; margin-bottom: 13px; border-bottom: 1px solid var(--line); }.annotation-card.selected { border-radius: 5px; outline: 1px solid var(--focus); outline-offset: 7px; }.annotation-card-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; color: var(--faint); font-size: 10px; margin-bottom: 11px; }.quote-button { text-align: left; display: block; width: 100%; border: none; padding: 0; background: transparent; }.annotation-card blockquote { margin: 0; padding: 1px 0 1px 10px; border-left: 2px solid #d6c371; color: var(--annotation-yellow-ink); font-family: Georgia, "Noto Serif SC", serif; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 170px; overflow-y: auto; }.card-green blockquote { border-color: #a7be91; color: var(--annotation-green-ink); }.card-blue blockquote { border-color: #9ab8ce; color: var(--annotation-blue-ink); }.card-pink blockquote { border-color: #d3a1ac; color: var(--annotation-pink-ink); }
+.annotation-body { color: var(--ink); font-size: 12px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; margin: 11px 0; }.annotation-actions { display: flex; flex-wrap: wrap; gap: 11px; padding-top: 9px; }.annotation-actions button { padding: 0; background: transparent; border: none; color: var(--muted); font-size: 10px; }.annotation-actions button:first-child { color: var(--accent); }.annotation-actions button:hover { text-decoration: underline; }
+.orphan-summary, .orphan-label, .orphan-reason { color: var(--warning); font-size: 10px; line-height: 1.8; }.orphan-summary { margin: 0 0 12px; }.orphan-reason { margin: 9px 0 0; }.relocated-label { color: var(--success); }.delete-confirm { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 10px; color: var(--danger); padding: 12px 0 0; }.delete-confirm button { border: 0; padding: 3px 5px; background: var(--danger-bg); color: var(--danger); }
+.reader-state { display: flex; flex: 1; flex-direction: column; justify-content: center; align-items: center; padding: 2rem; text-align: center; line-height: 1.9; color: var(--muted); }.reader-state h2 { color: var(--ink); font-size: 18px; }.reader-state button { border: 1px solid var(--line); border-radius: 5px; background: var(--surface); padding: 9px 15px; color: var(--accent); }.loading-mark { display: grid; place-items: center; width: 50px; height: 60px; border: 1px solid var(--line); border-radius: 3px 7px 7px 3px; font-family: SimSun, serif; color: var(--muted); }.pdf-pane { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+.paper-image-dialog { position: fixed; inset: 0; z-index: 100; background: var(--overlay); display: flex; align-items: center; justify-content: center; padding: 45px; }.paper-image-dialog img { max-width: 100%; max-height: 100%; object-fit: contain; }.paper-image-dialog button { position: absolute; right: 22px; top: 15px; border: none; background: var(--surface); color: var(--ink); border-radius: 5px; font-size: 30px; }
 @media (max-width: 1150px) { .reader-toolbar { padding: .65rem .8rem; }.reading-progress { display: none; }.annotation-sidebar { width: 250px; flex-basis: 250px; padding-left: 14px; padding-right: 14px; }.paper-article { padding-left: 28px; padding-right: 28px; }.size-button { display: none; } }
 </style>

@@ -13,7 +13,7 @@ from typing import cast
 import pytest
 import uvicorn
 from fastapi import HTTPException
-from playwright.sync_api import Browser, Page, expect, sync_playwright
+from playwright.sync_api import Browser, Locator, Page, expect, sync_playwright
 
 from knowledge_web.config import AppConfig
 from knowledge_web.paper_models import PaperBundle, SourceReference
@@ -82,6 +82,48 @@ def browser_scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
         assert not thread.is_alive(), "临时浏览器验收服务未能退出"
 
 
+@pytest.fixture
+def pdf_browser_scenario(
+    browser_scenario: BrowserScenario, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> BrowserScenario:
+    content = (
+        b"q 0.9 0.95 0.9 rg 20 20 260 320 re f Q\n"
+        b"BT /F1 16 Tf 35 280 Td (Knowledge appearance PDF) Tj ET\n"
+    )
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 360] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"endstream",
+    ]
+    pdf = bytearray(b"%PDF-1.7\n")
+    offsets: list[int] = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{number} 0 obj\n".encode() + body + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode())
+    for offset in offsets:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode())
+    pdf.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode(),
+    )
+    path = tmp_path / "appearance.pdf"
+    path.write_bytes(pdf)
+    source = browser_scenario.bundle.document.source
+    source.sha256 = hashlib.sha256(pdf).hexdigest()
+    source.original_path = str(path)
+    publish_bundle(browser_scenario.directory, browser_scenario.bundle)
+
+    def local_pdf(_source: SourceReference) -> Path:
+        return path
+
+    monkeypatch.setattr(PaperStore, "_zotero_pdf", staticmethod(local_pdf))
+    return browser_scenario
+
+
 @pytest.fixture(scope="session")
 def chromium_browser() -> Iterator[Browser]:
     with sync_playwright() as playwright:
@@ -113,6 +155,41 @@ def assert_no_horizontal_overflow(page: Page) -> None:
         """() => [...document.querySelectorAll('.main-stage, .workspace-topbar, .paper-stage')]
             .every(element => element.getBoundingClientRect().right <= window.innerWidth + 1)"""
     ), "主内容区域超出视口宽度"
+
+
+def open_appearance(page: Page) -> Locator:
+    page.get_by_role("button", name="个性化", exact=True).click()
+    dialog = page.get_by_role("dialog", name="个性化设置", exact=True)
+    expect(dialog).to_be_visible()
+    return dialog
+
+
+def assert_highlight_alignment(page: Page, language: str, exact: str) -> None:
+    page.wait_for_function(
+        """({language, exact}) => {
+            const region = document.querySelector(
+                `[data-anchor-region][data-block-id='b0001'][data-field='source'][data-language='${language}']`
+            );
+            if (!region) return false;
+            const walker = document.createTreeWalker(region, NodeFilter.SHOW_TEXT);
+            while (walker.nextNode()) {
+                const start = (walker.currentNode.textContent || '').indexOf(exact);
+                if (start < 0) continue;
+                const range = document.createRange();
+                range.setStart(walker.currentNode, start);
+                range.setEnd(walker.currentNode, start + exact.length);
+                const expected = [...range.getClientRects()].filter(rect => rect.width && rect.height);
+                const actual = [...document.querySelectorAll('.highlight-layer span')]
+                    .map(element => element.getBoundingClientRect());
+                return expected.length > 0 && expected.length === actual.length
+                    && expected.every(rect => actual.some(other =>
+                        ['left', 'top', 'width', 'height'].every(key => Math.abs(rect[key] - other[key]) <= 1.5)
+                    ));
+            }
+            return false;
+        }""",
+        arg={"language": language, "exact": exact},
+    )
 
 
 def save_document(page: Page) -> None:
@@ -351,3 +428,200 @@ def test_changed_translation_requires_rebinding(browser_scenario: BrowserScenari
     page.reload()
     expect(card.locator("blockquote")).to_have_text("修订说明")
     expect(page.locator(".highlight-layer span").first).to_be_visible()
+
+
+def test_appearance_preserves_editor_history_and_persists(browser_scenario: BrowserScenario, browser_page: Page) -> None:
+    scenario, page = browser_scenario, browser_page
+    note = scenario.root / "notes" / "papers" / "reading.md"
+    note.write_text(note.read_text(encoding="utf-8") + "\n[验收链接](https://example.org/)\n", encoding="utf-8")
+    original = note.read_bytes()
+    page.goto(f"{scenario.url}/?doc=notes%2Fpapers%2Freading.md")
+    page.get_by_role("button", name="编辑", exact=True).click()
+    editor = page.get_by_label("Markdown 源码", exact=True)
+    editor.click()
+    editor.press("Control+f")
+    expect(page.locator(".cm-search")).to_be_visible()
+    search_button_font = page.locator(".cm-search .cm-button").first.evaluate("element => getComputedStyle(element).fontSize")
+    page.locator(".cm-search [name=close]").click()
+    editor.press("Control+End")
+    marker = "未保存的外观验收草稿。"
+    page.keyboard.insert_text(f"\n{marker}")
+    editor.press("Shift+Home")
+    selection = page.evaluate("window.getSelection().toString()")
+    assert selection == marker
+    navigation_font = page.locator(".main-nav button").first.evaluate("element => getComputedStyle(element).fontSize")
+    original_background = page.locator(".main-stage").evaluate("element => getComputedStyle(element).backgroundColor")
+    dialog = open_appearance(page)
+    dialog.get_by_role("button", name="深色", exact=True).click()
+    expect(page.locator(".main-stage")).not_to_have_css("background-color", original_background)
+    dark_background = page.locator(".main-stage").evaluate("element => getComputedStyle(element).backgroundColor")
+    dialog.get_by_role("button", name="暖纸", exact=True).click()
+    expect(page.locator(".main-stage")).not_to_have_css("background-color", dark_background)
+    dialog.get_by_role("button", name="浅色", exact=True).click()
+    expect(page.locator(".main-stage")).to_have_css("background-color", original_background)
+    for label, value in [("背景色", "#f3f0e8"), ("文字色", "#243040"), ("强调色", "#7c3aed")]:
+        dialog.get_by_label(f"{label}十六进制", exact=True).fill(value)
+        dialog.get_by_label(f"{label}十六进制", exact=True).press("Tab")
+        expect(dialog.get_by_label(label, exact=True)).to_have_value(value)
+    dialog.get_by_label("阅读字号", exact=True).fill("28")
+    dialog.get_by_label("阅读字号", exact=True).press("Tab")
+    dialog.get_by_label("源码字号", exact=True).fill("24")
+    dialog.get_by_label("源码字号", exact=True).press("Tab")
+    dialog.get_by_role("button", name="关闭个性化设置", exact=True).click()
+
+    expect(page.locator(".main-stage")).to_have_css("background-color", "rgb(243, 240, 232)")
+    expect(page.locator(".markdown-document")).to_have_css("color", "rgb(36, 48, 64)")
+    expect(page.locator(".markdown-document").get_by_role("link", name="验收链接")).to_have_css("color", "rgb(124, 58, 237)")
+    expect(page.locator(".markdown-document")).to_have_css("font-size", "28px")
+    expect(page.locator(".cm-content")).to_have_css("font-size", "24px")
+    expect(page.locator(".main-nav button").first).to_have_css("font-size", navigation_font)
+    expect(page.locator(".save-state")).to_have_text("草稿未保存")
+    editor.focus()
+    page.wait_for_function("expected => window.getSelection()?.toString() === expected", arg=selection)
+    editor.press("Control+z")
+    expect(editor).not_to_contain_text(marker)
+    editor.press("Control+Shift+z")
+    expect(editor).to_contain_text(marker)
+    editor.press("Control+f")
+    expect(page.locator(".cm-search .cm-button").first).to_have_css("font-size", search_button_font)
+    page.locator(".cm-search [name=close]").click()
+    assert note.read_bytes() == original
+
+    page.reload()
+    expect(editor).to_contain_text(marker)
+    expect(page.locator(".draft-banner")).to_contain_text("已恢复此浏览器中尚未保存的草稿")
+    expect(page.locator(".markdown-document")).to_have_css("font-size", "28px")
+    expect(page.locator(".cm-content")).to_have_css("font-size", "24px")
+    expect(page.locator(".main-stage")).to_have_css("background-color", "rgb(243, 240, 232)")
+    saved = page.evaluate("JSON.parse(localStorage.getItem('knowledge-appearance:v1'))")
+    assert {key: saved[key] for key in ["background", "foreground", "accent", "readingFontSize", "editorFontSize"]} == {
+        "background": "#f3f0e8", "foreground": "#243040", "accent": "#7c3aed", "readingFontSize": 28, "editorFontSize": 24,
+    }
+    page.set_viewport_size({"width": 1024, "height": 768})
+    assert_no_horizontal_overflow(page)
+    expect(page.locator(".main-nav button").first).to_have_css("font-size", navigation_font)
+    dialog = open_appearance(page)
+    expect(dialog.get_by_label("阅读字号", exact=True)).to_have_value("28")
+    expect(dialog.get_by_label("源码字号", exact=True)).to_have_value("24")
+    assert dialog.evaluate(
+        """element => {
+            const rect = element.getBoundingClientRect();
+            return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight
+                && element.scrollWidth <= element.clientWidth;
+        }""",
+    ), "个性化设置超出 1024px 视口"
+    page.screenshot(path="/tmp/knowledge-web-appearance-editor-1024.png", full_page=True)
+    dialog.get_by_role("button", name="恢复默认", exact=True).click()
+    expect(dialog.get_by_label("阅读字号", exact=True)).to_have_value("17")
+    expect(dialog.get_by_label("源码字号", exact=True)).to_have_value("13")
+    dialog.get_by_role("button", name="关闭个性化设置", exact=True).click()
+    expect(editor).to_contain_text(marker)
+    expect(page.locator(".markdown-document")).to_have_css("font-size", "17px")
+    expect(page.locator(".cm-content")).to_have_css("font-size", "13px")
+    assert note.read_bytes() == original
+
+
+def test_appearance_reflows_paper_highlights_and_ignores_legacy_size(
+    browser_scenario: BrowserScenario, browser_page: Page,
+) -> None:
+    scenario, page = browser_scenario, browser_page
+    source = scenario.bundle.document.source
+    position_key = f"knowledge-reading:{source.library_prefix}:{source.item_key}:{source.attachment_key}"
+    page.goto(scenario.url)
+    page.evaluate(
+        """key => {
+            localStorage.setItem(key, JSON.stringify({mode: 'zh-CN', view: 'html', fontSize: 15}));
+            localStorage.setItem('knowledge-appearance:v1', JSON.stringify({
+                theme: 'light', background: '#fffefa', foreground: '#293c31', accent: '#315b46',
+                readingFontSize: 20, editorFontSize: 13,
+            }));
+        }""",
+        position_key,
+    )
+    page.goto(f"{scenario.url}/?paper={scenario.bundle.paper_id}&lang=zh-CN")
+    expect(page.locator(".paper-article")).to_have_css("font-size", "20px")
+    select_paper_text(page, "zh-CN", "示例文字")
+    page.get_by_label("评论", exact=True).fill("字号变化后仍对应同一段原文。")
+    save_paper_annotation(page)
+    card = page.locator(".annotation-card")
+    annotation_id = card.get_attribute("data-annotation-id")
+    assert annotation_id
+    annotation_file = scenario.root / "annotations" / f"{annotation_id}.json"
+    annotation_bytes = annotation_file.read_bytes()
+    assert_highlight_alignment(page, "zh-CN", "示例文字")
+    initial_rect = page.locator(".highlight-layer span").first.bounding_box()
+    assert initial_rect is not None
+    dialog = open_appearance(page)
+    dialog.get_by_role("button", name="深色", exact=True).click()
+    dialog.get_by_label("阅读字号", exact=True).fill("28")
+    dialog.get_by_label("阅读字号", exact=True).press("Tab")
+    dialog.get_by_role("button", name="关闭个性化设置", exact=True).click()
+    expect(page.locator(".paper-article")).to_have_css("font-size", "28px")
+    assert_highlight_alignment(page, "zh-CN", "示例文字")
+    enlarged_rect = page.locator(".highlight-layer span").first.bounding_box()
+    assert enlarged_rect is not None and enlarged_rect["height"] > initial_rect["height"]
+    page.get_by_role("button", name="双语", exact=True).click()
+    page.set_viewport_size({"width": 1024, "height": 768})
+    assert_highlight_alignment(page, "zh-CN", "示例文字")
+    assert_no_horizontal_overflow(page)
+    page.screenshot(path="/tmp/knowledge-web-appearance-paper-1024.png", full_page=True)
+    page.reload()
+    expect(page.locator(".paper-article")).to_have_css("font-size", "28px")
+    assert_highlight_alignment(page, "zh-CN", "示例文字")
+    expect(card.locator("blockquote")).to_have_text("示例文字")
+    assert annotation_file.read_bytes() == annotation_bytes
+
+    select_paper_text(page, "zh-CN", "示例文字")
+    page.get_by_label("评论", exact=True).fill("尚未保存的个性化验收批注。")
+    dialog = open_appearance(page)
+    dialog.get_by_role("button", name="暖纸", exact=True).click()
+    dialog.get_by_label("阅读字号", exact=True).fill("24")
+    dialog.get_by_label("阅读字号", exact=True).press("Tab")
+    dialog.get_by_role("button", name="关闭个性化设置", exact=True).click()
+    expect(page.get_by_label("评论", exact=True)).to_have_value("尚未保存的个性化验收批注。")
+    expect(page.locator(".annotation-draft blockquote")).to_have_text("示例文字")
+    assert annotation_file.read_bytes() == annotation_bytes
+
+
+def test_appearance_keeps_pdf_canvas_and_text_scale(pdf_browser_scenario: BrowserScenario, browser_page: Page) -> None:
+    scenario, page = pdf_browser_scenario, browser_page
+    page.goto(f"{scenario.url}/?paper={scenario.bundle.paper_id}")
+    page.get_by_role("button", name="原 PDF", exact=True).click()
+    expect(page.locator(".pdf-text-layer")).to_contain_text("Knowledge appearance PDF")
+    zoom = page.locator(".pdf-toolbar").get_by_label("缩放")
+    zoom.select_option("1.25")
+    expect(page.locator(".pdf-text-layer")).to_have_css("--total-scale-factor", "1.5625")
+    expect(page.locator(".pdf-text-layer")).to_contain_text("Knowledge appearance PDF")
+    snapshot_script = """element => {
+        const canvas = element.querySelector('canvas');
+        const layer = element.querySelector('.pdf-text-layer');
+        const style = getComputedStyle(layer);
+        return {
+            canvas: [canvas.width, canvas.height, canvas.style.width, canvas.style.height],
+            layer: [style.width, style.height, style.getPropertyValue('--total-scale-factor')],
+            text: [...layer.querySelectorAll('span')].map(span => {
+                const textStyle = getComputedStyle(span);
+                return [span.textContent, textStyle.fontSize, textStyle.transform, textStyle.color];
+            }),
+        };
+    }"""
+    before = page.locator(".pdf-viewer").evaluate(snapshot_script)
+    canvas_before = hashlib.sha256(page.locator(".pdf-sheet canvas").evaluate("canvas => canvas.toDataURL()").encode()).hexdigest()
+    toolbar_before = page.locator(".pdf-toolbar").evaluate("element => getComputedStyle(element).backgroundColor")
+    dialog = open_appearance(page)
+    dialog.get_by_role("button", name="深色", exact=True).click()
+    dialog.get_by_label("阅读字号", exact=True).fill("28")
+    dialog.get_by_label("阅读字号", exact=True).press("Tab")
+    dialog.get_by_label("源码字号", exact=True).fill("24")
+    dialog.get_by_label("源码字号", exact=True).press("Tab")
+    dialog.get_by_role("button", name="关闭个性化设置", exact=True).click()
+    expect(zoom).to_have_value("1.25")
+    expect(page.locator(".pdf-toolbar")).not_to_have_css("background-color", toolbar_before)
+    expect(page.locator(".pdf-sheet")).to_have_css("background-color", "rgb(255, 255, 255)")
+    assert page.locator(".pdf-viewer").evaluate(snapshot_script) == before
+    canvas_after = hashlib.sha256(page.locator(".pdf-sheet canvas").evaluate("canvas => canvas.toDataURL()").encode()).hexdigest()
+    assert canvas_after == canvas_before
+    page.set_viewport_size({"width": 1024, "height": 768})
+    assert_no_horizontal_overflow(page)
+    assert page.locator(".pdf-viewer").evaluate(snapshot_script) == before
+    page.screenshot(path="/tmp/knowledge-web-appearance-pdf-1024.png", full_page=True)

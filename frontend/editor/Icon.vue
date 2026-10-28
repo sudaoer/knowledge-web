@@ -23,6 +23,7 @@ const paths: Record<string, string[]> = {
   alert: ['M12 3L2 21h20z', 'M12 9v5M12 17h.01'],
   lock: ['M5 11h14v10H5z', 'M8 11V7a4 4 0 0 1 8 0v4M12 15v3'],
   home: ['M3 10l9-7 9 7M5 9v12h14V9M9 21v-8h6v8'],
+  palette: ['M12 3a9 9 0 1 0 0 18h1a2 2 0 0 0 1.4-3.4 1.5 1.5 0 0 1 1.1-2.6H18a3 3 0 0 0 3-3 9 9 0 0 0-9-9', 'M7 10h.01M10 7h.01M15 7h.01M17 11h.01'],
 };
 </script>
 

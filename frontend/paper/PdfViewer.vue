@@ -204,16 +204,18 @@ onBeforeUnmount(() => { generation++; renderGeneration++; searchGeneration++; re
 </template>
 
 <style scoped>
-.pdf-viewer { min-width: 0; min-height: 0; height: 100%; display: flex; flex-direction: column; background: #e9e6e0; }
-.pdf-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem 1.2rem; padding: .75rem 1rem; background: #faf8f4; border-bottom: 1px solid #dedbd3; font-size: .8rem; }
+.pdf-viewer { min-width: 0; min-height: 0; height: 100%; display: flex; flex-direction: column; background: var(--surface-alt); color: var(--ink); }
+.pdf-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem 1.2rem; padding: .75rem 1rem; background: var(--surface); border-bottom: 1px solid var(--line); font-size: .8rem; }
 .pdf-pagination, .pdf-pagination form, .pdf-search, .pdf-hits { display: flex; align-items: center; gap: .4rem; }
-.pdf-toolbar button, .pdf-toolbar input, .pdf-toolbar select { border: 1px solid #d4d8ce; border-radius: 5px; background: #fffefb; color: #244c3b; padding: .35rem .45rem; font: inherit; }
+.pdf-toolbar button, .pdf-toolbar input, .pdf-toolbar select { border: 1px solid var(--line); border-radius: 5px; background: var(--surface); color: var(--ink); padding: .35rem .45rem; font: inherit; }
 .pdf-toolbar button { cursor: pointer; }
+.pdf-toolbar button:hover { background: var(--hover); }
+.pdf-toolbar input::placeholder { color: var(--faint); }
 .pdf-toolbar button:disabled { opacity: .4; cursor: default; }
 .pdf-pagination input { width: 4rem; }
 .pdf-search input { width: 11rem; }
 .pdf-scroll { min-height: 0; flex: 1; overflow: auto; padding: 1.5rem; }
-.pdf-sheet { position: relative; background: white; margin: 0 auto; box-shadow: 0 4px 16px #2e34251a; }
+.pdf-sheet { position: relative; background: white; margin: 0 auto; box-shadow: 0 4px 16px var(--shadow); }
 .pdf-sheet canvas { display: block; }
 .pdf-text-layer { position: absolute; text-align: initial; inset: 0; overflow: clip; line-height: 1; text-size-adjust: none; forced-color-adjust: none; transform-origin: 0 0; z-index: 2; --min-font-size: 1; --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size)); --min-font-size-inv: calc(1 / var(--min-font-size)); }
 .pdf-text-layer :deep(span), .pdf-text-layer :deep(br) { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0 0; }
@@ -222,5 +224,5 @@ onBeforeUnmount(() => { generation++; renderGeneration++; searchGeneration++; re
 .pdf-text-layer :deep(::selection) { background: #a8c8e866; }
 .pdf-text-layer :deep(.pdf-found) { background: #f7d35888; border-radius: 2px; }
 .pdf-message { margin: 2rem; line-height: 1.8; }
-.pdf-error { color: #9a392e; }
+.pdf-error { color: var(--danger); }
 </style>
