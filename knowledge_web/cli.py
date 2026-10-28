@@ -68,6 +68,8 @@ def main() -> None:
                 if config.lan:
                     print(f"局域网访问：使用本机的局域网 IP 和端口 {port}，并输入个人口令。", flush=True)
                 uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False)).run(sockets=[listener])
+    except KeyboardInterrupt:
+        parser.exit(130, "知识库服务已停止。\n")
     except (ValueError, OSError) as exc:
         parser.exit(1, f"启动失败：{exc}\n")
 

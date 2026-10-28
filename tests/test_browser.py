@@ -227,6 +227,37 @@ def select_paper_text(page: Page, language: str, exact: str, block_id: str = "b0
     )
 
 
+@pytest.mark.parametrize("width,height", [(1440, 900), (1024, 768), (768, 600)])
+def test_sidebar_directory_scrolls_independently(
+    browser_scenario: BrowserScenario, browser_page: Page, width: int, height: int,
+) -> None:
+    scenario, page = browser_scenario, browser_page
+    for index in range(80):
+        (scenario.root / "notes" / f"scroll-{index:03d}.md").write_text(
+            f"# 滚动条目 {index:03d}\n", encoding="utf-8",
+        )
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(scenario.url)
+    tree = page.locator(".tree-scroll")
+    last_note = tree.locator(".tree-file[title='notes/scroll-079.md']")
+    expect(last_note).to_be_attached()
+    assert page.locator(".workspace-sidebar").evaluate(
+        "element => element.getBoundingClientRect().bottom <= window.innerHeight + 1"
+    ), "侧栏超出视口高度"
+    assert tree.evaluate("element => element.scrollHeight > element.clientHeight"), "长目录未形成滚动区域"
+    expect(last_note).not_to_be_in_viewport()
+    tree.hover()
+    page.mouse.wheel(0, 10000)
+    expect(last_note).to_be_in_viewport()
+    assert tree.evaluate("element => element.scrollTop > 0"), "鼠标滚轮未滚动目录"
+    assert page.evaluate("window.scrollY === 0"), "目录滚动带动了整个页面"
+    expect(page.locator(".brand")).to_be_in_viewport()
+    expect(page.locator(".sidebar-footer")).to_be_in_viewport()
+    last_note.click()
+    expect(page.locator(".markdown-document")).to_contain_text("滚动条目 079")
+    assert_no_horizontal_overflow(page)
+
+
 def test_document_read_directory_edit_draft_and_search(browser_scenario: BrowserScenario, browser_page: Page) -> None:
     scenario, page = browser_scenario, browser_page
     note = scenario.root / "notes" / "papers" / "reading.md"
