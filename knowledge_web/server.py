@@ -37,7 +37,8 @@ class AccessMiddleware(BaseHTTPMiddleware):
             allowed = True
         if self.config.lan:
             try:
-                allowed = ipaddress.ip_address(hostname).is_private
+                address = ipaddress.ip_address(hostname)
+                allowed = address.is_private or address in ipaddress.ip_network("100.64.0.0/10")
             except ValueError:
                 pass
         if not allowed:

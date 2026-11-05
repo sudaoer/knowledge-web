@@ -11,6 +11,7 @@ pixi install
 pnpm install --frozen-lockfile
 pnpm build
 cp knowledge-web.example.toml knowledge-web.local.toml
+pixi run python -m knowledge_web set-password
 pixi run serve
 ```
 
@@ -67,14 +68,16 @@ pixi run serve --config /path/to/knowledge-web.local.toml
 
 ## 局域网
 
-先交互式设置至少 12 个字符的访问口令，再启用局域网监听：
+`pixi run serve` 默认启用局域网监听。首次使用时，先交互式设置至少 12 个字符的访问口令：
 
 ```bash
 pixi run python -m knowledge_web set-password
-pixi run serve --lan
+pixi run serve
 ```
 
-在其他设备中使用服务端局域网 IP 和终端显示的端口。口令通过隐藏输入设置，本机只存加盐哈希；登录会话有效期为一天，重启服务后需要重新登录。默认本机模式只监听 `127.0.0.1`。
+在其他设备中使用服务端局域网 IP 和终端显示的端口。口令通过隐藏输入设置，本机只存加盐哈希；登录会话有效期为一天，重启服务后需要重新登录。仅需本机访问时，使用 `pixi run python -m knowledge_web serve`，只监听 `127.0.0.1`。
+
+局域网模式也允许 Tailscale 使用的 `100.64.0.0/10` 共享地址段，以及 ZeroTier 等虚拟组网使用的私有地址段。通过服务端对应的虚拟内网 IP 和相同端口访问，仍需输入个人口令。
 
 ## 检查与备份
 

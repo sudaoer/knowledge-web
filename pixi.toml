@@ -22,7 +22,7 @@ pyright = ">=1.1.400,<2"
 playwright = ">=1.55,<2"
 
 [tasks]
-serve = "python -m knowledge_web serve"
+serve = "python -m knowledge_web serve --lan"
 test = "python -m pytest tests -q -m 'not browser'"
 test-browser = "python -m pytest tests -q -m browser"
 typecheck = "python -m pyright"

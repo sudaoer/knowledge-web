@@ -323,11 +323,12 @@ def test_pdf_api_supports_verified_byte_ranges(api: ApiScenario) -> None:
     assert "哈希" in invalid.json()["detail"]
 
 
-def test_lan_session_requires_password_and_sets_private_cookie(api: ApiScenario) -> None:
+@pytest.mark.parametrize("host", ["192.168.1.7", "10.147.20.39", "100.64.0.0", "100.91.210.83", "100.127.255.255"])
+def test_lan_session_requires_password_and_sets_private_cookie(api: ApiScenario, host: str) -> None:
     config = replace(api.config, lan=True, host="0.0.0.0")
     password = "integration-test-password"
     set_password(config, password)
-    with TestClient(create_app(config), base_url="http://192.168.1.7:52643", client=("192.168.1.8", 48322)) as client:
+    with TestClient(create_app(config), base_url=f"http://{host}:52643", client=("192.168.1.8", 48322)) as client:
         assert client.get("/api/workspace").status_code == 401
         assert client.get(f"/papers/{api.bundle.paper_id}/paper.en.md").status_code == 401
         assert client.post("/api/session", json={"password": "wrong-password"}).status_code == 401
@@ -337,8 +338,19 @@ def test_lan_session_requires_password_and_sets_private_cookie(api: ApiScenario)
         assert "httponly" in cookie and "samesite=strict" in cookie
         assert client.get("/api/workspace").status_code == 200
         assert client.get(f"/papers/{api.bundle.paper_id}/paper.en.md").status_code == 200
-    with TestClient(create_app(config), base_url="http://192.168.1.7:52643", client=("192.168.1.9", 48323)) as other:
+    with TestClient(create_app(config), base_url=f"http://{host}:52643", client=("192.168.1.9", 48323)) as other:
         assert other.get("/api/workspace").status_code == 401
+
+
+@pytest.mark.parametrize("host", ["100.63.255.255", "100.128.0.0", "8.8.8.8", "untrusted.example"])
+def test_lan_rejects_public_and_untrusted_hosts(api: ApiScenario, host: str) -> None:
+    config = replace(api.config, lan=True, host="0.0.0.0")
+    with TestClient(create_app(config), base_url=f"http://{host}:52643", client=("192.168.1.8", 48322)) as client:
+        assert client.get("/api/workspace").status_code == 403
+
+
+def test_local_mode_rejects_shared_address_hosts(api: ApiScenario) -> None:
+    assert api.client.get("/api/workspace", headers={"Host": "100.91.210.83:52643"}).status_code == 403
 
 
 def test_host_origin_and_cross_site_requests_are_rejected(api: ApiScenario) -> None:
