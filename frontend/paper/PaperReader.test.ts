@@ -84,6 +84,70 @@ async function selectSource(wrapper: VueWrapper) {
 }
 
 describe("论文阅读与批注表单", () => {
+  it("持续滚动时立即更新页码和百分比，停止后才保存阅读位置", async () => {
+    apiPaper.document.blocks.push({ ...copy(apiPaper.document.blocks[0]), id: "b0002", page: 2, segment_id: "b0002.text" });
+    const wrapper = await open();
+    const scroller = wrapper.get(".paper-scroll");
+    const element = scroller.element as HTMLElement;
+    Object.defineProperties(element, { scrollHeight: { configurable: true, value: 2100 }, clientHeight: { configurable: true, value: 600 } });
+    element.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
+    for (const [index, block] of wrapper.findAll("[data-paper-block]").entries()) {
+      const top = [0, 100, 200, 700][index];
+      const height = [100, 100, 500, 1400][index];
+      block.element.getBoundingClientRect = () => new DOMRect(0, top - element.scrollTop, 800, height);
+    }
+    const key = "knowledge-reading:users/1:ABCDEF01:ABCDEF02";
+    localStorage.removeItem(key);
+    element.scrollTop = 300;
+    await scroller.trigger("scroll");
+    expect(wrapper.get(".reading-progress").text()).toBe("原文第 1 页 · 20%");
+    await advance(179);
+    expect(localStorage.getItem(key)).toBeNull();
+    element.scrollTop = 900;
+    await scroller.trigger("scroll");
+    expect(wrapper.get(".reading-progress").text()).toBe("原文第 3 页 · 60%");
+    await advance(179);
+    expect(localStorage.getItem(key)).toBeNull();
+    await advance(1);
+    expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ block: "b0002", offset: 224 });
+  });
+
+  it("滚动超出边界时百分比保持在零到一百之间，无滚动空间时为零", async () => {
+    const wrapper = await open();
+    const scroller = wrapper.get(".paper-scroll");
+    const element = scroller.element as HTMLElement;
+    Object.defineProperties(element, { scrollHeight: { configurable: true, value: 2100 }, clientHeight: { configurable: true, value: 600 } });
+    for (const [scrollTop, percentage] of [[-40, 0], [2000, 100]]) {
+      element.scrollTop = scrollTop;
+      await scroller.trigger("scroll");
+      expect(wrapper.get(".reading-progress").text()).toContain(`· ${percentage}%`);
+    }
+    Object.defineProperty(element, "scrollHeight", { configurable: true, value: 600 });
+    element.scrollTop = 0;
+    await scroller.trigger("scroll");
+    expect(wrapper.get(".reading-progress").text()).toContain("· 0%");
+  });
+
+  it("正文布局变化后无需继续滚动即可更新阅读百分比", async () => {
+    let resize = () => {};
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { resize = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    const wrapper = await open();
+    const scroller = wrapper.get(".paper-scroll");
+    const element = scroller.element as HTMLElement;
+    Object.defineProperties(element, { scrollHeight: { configurable: true, value: 2100 }, clientHeight: { configurable: true, value: 600 } });
+    element.scrollTop = 600;
+    await scroller.trigger("scroll");
+    expect(wrapper.get(".reading-progress").text()).toContain("· 40%");
+    Object.defineProperty(element, "scrollHeight", { configurable: true, value: 3600 });
+    resize();
+    await flushPromises();
+    expect(wrapper.get(".reading-progress").text()).toContain("· 20%");
+  });
+
   it("默认显示正文两种语言，并允许原 PDF 缺失时继续阅读", async () => {
     const wrapper = await open();
     expect(wrapper.get('[data-block-id="b0001"][data-language="en"]').isVisible()).toBe(true);

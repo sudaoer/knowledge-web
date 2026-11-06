@@ -145,7 +145,7 @@ async function load(): Promise<void> {
   loading.value = false;
   await nextTick();
   syncRegions();
-  if (typeof ResizeObserver !== "undefined" && canvas.value) { observer = new ResizeObserver(scheduleHighlights); observer.observe(canvas.value); }
+  if (typeof ResizeObserver !== "undefined" && canvas.value) { observer = new ResizeObserver(updateReadingLayout); observer.observe(canvas.value); if (scroller.value) observer.observe(scroller.value); }
   if (props.annotationId) await showAnnotation(props.annotationId);
   else if (location.hash) await goToAnchor(decodeURIComponent(location.hash.slice(1)));
   else if (saved.block && view.value === "html") {
@@ -157,7 +157,12 @@ async function load(): Promise<void> {
 
 function syncRegions(): void {
   if (article.value) regions.value = collectRegions(article.value);
+  updateReadingLayout();
+}
+
+function updateReadingLayout(): void {
   scheduleHighlights();
+  updateReadingProgress();
 }
 
 function scheduleHighlights(): void {
@@ -430,6 +435,7 @@ async function applyBundle(next: PaperBundle, signal?: AbortSignal): Promise<voi
   const element = article.value?.querySelector<HTMLElement>(`[data-paper-block="${CSS.escape(position.block)}"]`);
   if (element && scroller.value) scroller.value.scrollTop += element.getBoundingClientRect().top - scroller.value.getBoundingClientRect().top - 24 + position.offset;
   else if (scroller.value) scroller.value.scrollTop = scrollTop;
+  updateReadingProgress();
   await refreshPdfStatus(next, signal);
 }
 async function acceptBundleUpdate(): Promise<void> {
@@ -551,16 +557,19 @@ function savePosition(): void {
   try { localStorage.setItem(positionKey.value, JSON.stringify({ ...currentPosition(), mode: mode.value, view: view.value })); } catch { /* 存储空间不足不影响阅读。 */ }
 }
 
+function updateReadingProgress(): void {
+  const element = scroller.value;
+  if (!element || view.value !== "html") return;
+  const scrollRange = element.scrollHeight - element.clientHeight;
+  progress.value = scrollRange > 0 ? Math.round(100 * Math.max(0, Math.min(1, element.scrollTop / scrollRange))) : 0;
+  const position = currentPosition();
+  currentPage.value = (blocks.value.find((block) => block.id === position.block)?.page ?? 0) + 1;
+}
+
 function onScroll(): void {
+  updateReadingProgress();
   clearTimeout(scrollTimer);
-  scrollTimer = window.setTimeout(() => {
-    const element = scroller.value;
-    if (!element) return;
-    progress.value = element.scrollHeight > element.clientHeight ? Math.round(100 * element.scrollTop / (element.scrollHeight - element.clientHeight)) : 0;
-    const position = currentPosition();
-    currentPage.value = (blocks.value.find((block) => block.id === position.block)?.page ?? 0) + 1;
-    savePosition();
-  }, 180);
+  scrollTimer = window.setTimeout(savePosition, 180);
 }
 
 async function toggleOutline(): Promise<void> { if (!outlineOpen.value && (readerRoot.value?.clientWidth ?? 1200) < 1050 && !await flushPendingEdits()) return; outlineOpen.value = !outlineOpen.value; if (outlineOpen.value && (readerRoot.value?.clientWidth ?? 1200) < 1050) annotationsOpen.value = false; }
@@ -571,7 +580,7 @@ watch(() => props.initialLanguage, (language) => { if (language && ["en", "zh-CN
 watch([mode, view, fontSize], async () => { await nextTick(); syncRegions(); if (canvas.value) observer?.observe(canvas.value); savePosition(); });
 watch([records, annotationEdit], scheduleHighlights, { deep: true });
 watch(() => annotationEdit.value ? annotationContent(annotationEdit.value.annotation) : "", scheduleSave);
-watch([annotationsOpen, outlineOpen], async () => { await nextTick(); scheduleHighlights(); });
+watch([annotationsOpen, outlineOpen], async () => { await nextTick(); updateReadingLayout(); });
 onMounted(() => {
   window.addEventListener("hashchange", onHashChange);
   window.addEventListener("focus", onFocus);
@@ -597,12 +606,12 @@ onBeforeUnmount(() => { savePosition(); unmounted = true; generation++; syncCont
           <div v-if="view === 'pdf'" class="pdf-pane"><PdfViewer v-if="pdfStatus?.available" :paper-id="paperId" :source-hash="bundle.document.source.sha256" /><div v-else class="reader-state"><h2>原 PDF 暂不可用</h2><p>{{ pdfStatus?.reason || '未找到与论文来源哈希一致的 PDF 文件。' }}</p><button type="button" @click="view = 'html'">继续阅读正文</button></div></div>
           <div v-show="view === 'html'" ref="scroller" class="paper-scroll" @scroll.passive="onScroll">
             <div ref="canvas" class="paper-canvas" :style="{ '--reading-font-size': `${fontSize}px` }">
-              <article ref="article" class="paper-article" :class="`mode-${mode}`" @pointerup="captureSelection" @keyup.shift="captureSelection" @click="onArticleClick" @load.capture="scheduleHighlights">
+              <article ref="article" class="paper-article" :class="`mode-${mode}`" @pointerup="captureSelection" @keyup.shift="captureSelection" @click="onArticleClick" @load.capture="updateReadingLayout">
                 <header id="meta.title" class="paper-hero" data-paper-block="meta.title"><p class="paper-eyebrow" data-anchor-ignore>论文阅读 <span>·</span> {{ bundle.document.metadata.date || '未标日期' }}</p><h1><AnchoredText block-id="meta.title" field="meta.title" language="zh-CN" :visible="visible('zh-CN') && !!translations['meta.title']" :html="renderRich(translations['meta.title'] || '')" /><AnchoredText block-id="meta.title" field="meta.title" language="en" :visible="visible('en') || !translations['meta.title']" :html="renderRich(bundle.document.metadata.title)" /></h1><p class="paper-authors">{{ [...new Set(bundle.document.metadata.creators)].join(' · ') }}</p><div class="paper-meta"><span v-if="bundle.document.metadata.publication">{{ bundle.document.metadata.publication }}</span><a v-if="bundle.document.metadata.doi" :href="`https://doi.org/${bundle.document.metadata.doi}`">DOI {{ bundle.document.metadata.doi }} ↗</a></div></header>
                 <div v-for="note in bundle.document.front_matter_notes" :id="blockAnchor(note.id)" :key="note.id" :data-paper-block="note.id" class="paper-note"><sup data-anchor-ignore>{{ note.marker }}</sup><AnchoredText v-for="language in languages" :key="language" :block-id="note.id" field="note" :language="language" :visible="visible(language)" :html="renderRich(language === 'en' ? note.source : translations[note.segment_id] || '')" /></div>
                 <section v-if="bundle.document.metadata.abstract" id="meta.abstract" data-paper-block="meta.abstract" class="paper-abstract"><h2 data-anchor-ignore>摘要 <span>元数据摘要</span></h2><AnchoredText v-for="language in languages" :key="language" block-id="meta.abstract" field="meta.abstract" :language="language" :visible="visible(language)" :html="renderRich(language === 'en' ? bundle.document.metadata.abstract : translations['meta.abstract'] || '')" /><button v-if="annotationCount('meta.abstract')" type="button" class="meta-annotation-count" data-anchor-ignore @click="showBlockAnnotations('meta.abstract')">{{ annotationCount('meta.abstract') }} 条批注</button></section>
                 <PaperBlock v-for="block in blocks" :key="block.id" :block="block" :mode="mode" :paper-id="paperId" :translations="translations" :media="media" :media-hashes="mediaHashes" :annotation-count="annotationCount(block.id)" @open-image="(src, alt) => imageDialog = { src, alt }" @annotate="annotateBlock" @show-annotations="showBlockAnnotations" />
-                <section v-if="bundle.document.endnotes.length" class="paper-endnotes"><h2>注释</h2><div v-for="note in bundle.document.endnotes" :id="blockAnchor(note.id)" :key="note.id" :data-paper-block="note.id" class="paper-note"><sup data-anchor-ignore>{{ note.marker }}</sup><AnchoredText v-for="language in languages" :key="language" :block-id="note.id" field="note" :language="language" :visible="visible(language)" :html="renderRich(language === 'en' ? note.url || note.source : translations[note.segment_id] || note.url || '')" /><span class="note-page" data-anchor-ignore>原文第 {{ note.page + 1 }} 页</span></div></section>
+                <section v-if="bundle.document.endnotes.length" class="paper-endnotes"><h2>注释</h2><div v-for="note in bundle.document.endnotes" :id="blockAnchor(note.id)" :key="note.id" :data-paper-block="note.id" class="paper-note"><sup data-anchor-ignore>{{ note.marker }}</sup><AnchoredText v-for="language in languages" :key="language" :block-id="note.id" field="note" :language="language" :visible="visible(language)" :html="renderRich(language === 'en' ? note.url || note.source : translations[note.segment_id] || note.url || '')" /></div></section>
                 <footer class="paper-end" data-anchor-ignore><span>全文完</span><button type="button" @click="goToBlock('meta.title')">返回开头 ↑</button></footer>
               </article>
               <div class="highlight-layer" aria-hidden="true"><span v-for="(rect, index) in rectangles" :key="`${rect.id}-${index}`" :class="[`highlight-${rect.color}`, { 'block-highlight': rect.block, 'selected-highlight': rect.id === selectedId }]" :style="{ left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` }" /></div>
@@ -679,7 +688,6 @@ onBeforeUnmount(() => { savePosition(); unmounted = true; generation++; syncCont
 .mode-en :deep(.heading-pair .text-en) { font-size: 1em; font-weight: 600; }
 .paper-article :deep(.block-tools) { display: flex; justify-content: flex-end; align-items: center; gap: .65rem; font: 10px/1.6 sans-serif; margin-top: 5px; user-select: none; }
 .paper-article :deep(.block-tools button), .meta-annotation-count { border: none; border-radius: 3px; background: var(--soft); color: var(--muted); padding: 3px 6px; cursor: pointer; font-size: 10px; }
-.paper-article :deep(.page-marker) { color: var(--faint); }
 .paper-article :deep(.block-tools .annotation-count), .meta-annotation-count { background: var(--warning-bg); color: var(--warning); }
 .paper-article :deep(.figure-members) { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; }
 .paper-article :deep(.figure-members.layout-column) { flex-direction: column; align-items: center; }
@@ -699,7 +707,6 @@ onBeforeUnmount(() => { savePosition(); unmounted = true; generation++; syncCont
 .paper-article :deep(.translation-missing) { font-size: 12px; color: var(--faint); }
 .paper-note { margin: 18px 0; position: relative; }
 .paper-note sup { color: var(--muted); }
-.note-page { font-size: 10px; color: var(--faint); }
 .paper-endnotes > h2 { font-size: 1.1em; }
 .paper-end { display: flex; justify-content: space-between; padding: 30px 0 10px; border-top: 1px solid var(--line); color: var(--faint); font-size: 11px; }
 .paper-end button { background: none; border: 0; color: var(--accent); }

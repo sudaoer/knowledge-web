@@ -88,8 +88,7 @@ const blockLanguage = computed<Language>(() => props.block.kind === "equation" |
     <div v-if="block.footnote_source" class="block-footnote">
       <AnchoredText v-for="language in languages" :key="language" :block-id="block.id" field="footnote" :language="language" :visible="visible(language)" :html="renderRich(translated('footnote', language))" />
     </div>
-    <div class="block-tools" data-anchor-ignore>
-      <span class="page-marker">{{ pages }}</span>
+    <div v-if="figure || ['table', 'equation', 'algorithm'].includes(block.kind) || annotationCount" class="block-tools" data-anchor-ignore>
       <button v-if="figure || ['table', 'equation', 'algorithm'].includes(block.kind)" type="button" @click="emit('annotate', block.id, 'source', blockLanguage)">整块批注</button>
       <button v-if="annotationCount" type="button" class="annotation-count" @click="emit('showAnnotations', block.id)">{{ annotationCount }} 条批注</button>
     </div>
