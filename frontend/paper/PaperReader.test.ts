@@ -1,12 +1,12 @@
 import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PaperReader from "../PaperReader.vue";
-import { request } from "../api";
+import { ApiError, request } from "../api";
 import { contentHash } from "./anchors";
 import type { Annotation, AnnotationRecord, PaperBundle } from "./types";
 
 vi.mock("../api", async () => ({ ...await vi.importActual("../api"), request: vi.fn() }));
-vi.mock("./PdfViewer.vue", () => ({ default: { template: '<div>PDF 阅读器</div>' } }));
+vi.mock("./PdfViewer.vue", () => ({ __esModule: true, default: { template: '<div>PDF 阅读器</div>' } }));
 
 const sourceText = "A source paragraph for annotation.";
 const paper: PaperBundle = {
@@ -29,26 +29,46 @@ function originalAnnotation(): Annotation {
 }
 let apiRecords: AnnotationRecord[];
 let wrappers: VueWrapper[];
+let apiPaper: PaperBundle;
+let revisionCounter: number;
+const copy = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+interface ReaderApi { flushPendingEdits(): Promise<boolean>; synchronize(): Promise<void>; hasPendingEdits: boolean }
+function reader(wrapper: VueWrapper): ReaderApi { return wrapper.vm as unknown as ReaderApi; }
+function mutations(method = "PUT") { return vi.mocked(request).mock.calls.filter(([, options]) => options?.method === method); }
+async function advance(milliseconds: number) { await vi.advanceTimersByTimeAsync(milliseconds); await flushPromises(); }
+async function mockApi(url: string, options?: RequestInit): Promise<unknown> {
+  if (options?.method === "POST" || options?.method === "PUT") {
+    const annotation = JSON.parse(String(options.body)) as Annotation;
+    const record = { annotation, revision: `saved-${++revisionCounter}` };
+    apiRecords = [...apiRecords.filter((item) => item.annotation.id !== annotation.id), record];
+    return copy(record);
+  }
+  if (url.startsWith("/api/annotations/")) {
+    const record = apiRecords.find((item) => item.annotation.id === url.split("/").at(-1));
+    if (!record) throw new ApiError(404, "批注不存在");
+    return copy(record);
+  }
+  if (url.includes("/api/annotations")) return copy(apiRecords);
+  if (url.endsWith("/pdf-status")) return { available: false, reason: "缺少源 PDF" };
+  if (url.startsWith("/api/papers/")) return { ...copy(apiPaper), paper_id: decodeURIComponent(url.slice("/api/papers/".length)) };
+  throw new Error(`未配置测试请求：${url}`);
+}
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  Object.defineProperty(document, "hidden", { configurable: true, value: false });
   const storage = new Map<string, string>();
   vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value), removeItem: (key: string) => storage.delete(key), clear: () => storage.clear() });
   vi.stubGlobal("CSS", { escape: (value: string) => value });
-  apiRecords = []; wrappers = []; history.replaceState(null, "", "/");
+  apiRecords = []; apiPaper = copy(paper); revisionCounter = 0; wrappers = []; history.replaceState(null, "", "/");
   vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1)); vi.stubGlobal("cancelAnimationFrame", vi.fn());
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   Object.defineProperty(Element.prototype, "scrollTo", { configurable: true, value: vi.fn() });
   Object.defineProperty(Element.prototype, "scrollBy", { configurable: true, value: vi.fn() });
   Object.defineProperty(Element.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
   vi.mocked(request).mockReset();
-  vi.mocked(request).mockImplementation(async (url, options) => {
-    if (options?.method === "POST" || options?.method === "PUT") return { annotation: JSON.parse(String(options.body)), revision: "saved-revision" };
-    if (url.includes("/api/annotations")) return JSON.parse(JSON.stringify(apiRecords));
-    if (url.endsWith("/pdf-status")) return { available: false, reason: "缺少源 PDF" };
-    if (url.startsWith("/api/papers/")) return { ...paper, paper_id: decodeURIComponent(url.slice("/api/papers/".length)) };
-    throw new Error(`未配置测试请求：${url}`);
-  });
+  vi.mocked(request).mockImplementation(mockApi as typeof request);
 });
-afterEach(() => { wrappers.forEach((wrapper) => wrapper.unmount()); vi.unstubAllGlobals(); window.getSelection()?.removeAllRanges(); });
+afterEach(() => { wrappers.forEach((wrapper) => wrapper.unmount()); vi.useRealTimers(); vi.unstubAllGlobals(); window.getSelection()?.removeAllRanges(); });
 async function open(paperId = "paper-one") {
   const wrapper = mount(PaperReader, { props: { paperId }, attachTo: document.body }); wrappers.push(wrapper); await flushPromises(); return wrapper;
 }
@@ -74,49 +94,277 @@ describe("论文阅读与批注表单", () => {
     expect(wrapper.get('[data-block-id="b0001"][data-language="en"]').isVisible()).toBe(true);
   });
 
-  it("创建文字批注，提交码点范围、来源四字段及完整时间", async () => {
+  it("选择文字只提供添加动作，点击后创建且后续评论与颜色自动保存", async () => {
     const wrapper = await open(); await selectSource(wrapper);
-    await wrapper.get("textarea").setValue("选区评论"); await wrapper.get(".annotation-draft").trigger("submit"); await flushPromises();
-    const call = vi.mocked(request).mock.calls.find(([, options]) => options?.method === "POST")!;
-    const saved = JSON.parse(String(call[1]?.body)) as Annotation;
-    expect(saved.targets[0]).toMatchObject({ exact: "source paragraph", start: 2, end: 18, language: "en" });
-    expect(Object.keys(saved.source).sort()).toEqual(["attachment_key", "item_key", "library_prefix", "sha256"]);
-    expect(saved.body).toBe("选区评论"); expect(saved.created_at).toMatch(/Z$/); expect(wrapper.text()).toContain("批注已保存。");
+    expect(mutations("POST")).toHaveLength(0);
+    expect(wrapper.find("textarea").exists()).toBe(false);
+    await button(wrapper, "添加批注");
+    const created = JSON.parse(String(mutations("POST")[0][1]?.body)) as Annotation;
+    expect(created.targets[0]).toMatchObject({ exact: "source paragraph", start: 2, end: 18, language: "en" });
+    expect(Object.keys(created.source).sort()).toEqual(["attachment_key", "item_key", "library_prefix", "sha256"]);
+    expect(created.created_at).toMatch(/Z$/);
+    await wrapper.get("textarea").setValue("选区评论");
+    await wrapper.get('input[value="green"]').setValue(true);
+    await advance(499); expect(mutations()).toHaveLength(0);
+    await advance(1);
+    expect(apiRecords[0].annotation).toMatchObject({ body: "选区评论", color: "green", id: created.id });
+    expect(wrapper.get(".annotation-save-state").text()).toBe("已自动保存");
+    expect(wrapper.find("textarea").exists()).toBe(true);
+    expect(wrapper.text()).not.toContain("保存批注");
   });
 
-  it("读取 Vue 响应式批注后可编辑评论，携带原版本进行保存", async () => {
+  it("已有批注自动携带原版本，持续输入最长两秒提交一次", async () => {
     apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
     const wrapper = await open(); await button(wrapper, "编辑");
     expect((wrapper.get("textarea").element as HTMLTextAreaElement).value).toBe("已有评论");
-    await wrapper.get("textarea").setValue("修改评论"); await wrapper.get(".annotation-draft").trigger("submit"); await flushPromises();
-    const call = vi.mocked(request).mock.calls.find(([, options]) => options?.method === "PUT")!;
-    expect(call[1]?.headers).toEqual({ "If-Match": '"original-revision"' });
-    expect(JSON.parse(String(call[1]?.body)).body).toBe("修改评论");
+    for (let i = 0; i < 5; i++) { await wrapper.get("textarea").setValue(`输入${i}`); await advance(400); }
+    expect(mutations()).toHaveLength(1);
+    expect(mutations()[0][1]?.headers).toEqual({ "If-Match": '\"original-revision\"' });
+    expect(apiRecords[0].annotation.body).toBe("输入4");
   });
 
-  it("旧来源批注保留评论编辑，并在手动重新绑定时使用当前四字段来源", async () => {
+  it("请求期间仍可输入，串行提交余下改动且响应不覆盖新内容", async () => {
+    apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
+    const wrapper = await open(); await button(wrapper, "编辑");
+    let release!: (value: AnnotationRecord) => void;
+    vi.mocked(request).mockImplementation(async (url, options) => {
+      if (options?.method === "PUT" && !release) return await new Promise<AnnotationRecord>((resolve) => { release = resolve; });
+      return await mockApi(url, options);
+    });
+    await wrapper.get("textarea").setValue("第一版");
+    await advance(500);
+    expect(reader(wrapper).hasPendingEdits).toBe(true);
+    expect(wrapper.get("textarea").attributes("disabled")).toBeUndefined();
+    await wrapper.get("textarea").setValue("继续输入的第二版");
+    const first = JSON.parse(String(mutations()[0][1]?.body)) as Annotation;
+    release({ annotation: first, revision: "first-written" }); await flushPromises();
+    expect((wrapper.get("textarea").element as HTMLTextAreaElement).value).toBe("继续输入的第二版");
+    expect(mutations()).toHaveLength(2);
+    expect(mutations()[1][1]?.headers).toEqual({ "If-Match": '\"first-written\"' });
+    expect(apiRecords[0].annotation.body).toBe("继续输入的第二版");
+    expect(reader(wrapper).hasPendingEdits).toBe(false);
+  });
+
+  it("新建请求响应丢失时按固定 UUID 核查，避免创建重复批注", async () => {
+    const wrapper = await open(); await selectSource(wrapper);
+    vi.mocked(request).mockImplementation(async (url, options) => {
+      if (options?.method === "POST") { await mockApi(url, options); throw new Error("响应丢失"); }
+      return await mockApi(url, options);
+    });
+    await button(wrapper, "添加批注");
+    expect(mutations("POST")).toHaveLength(1);
+    expect(apiRecords).toHaveLength(1);
+    expect(vi.mocked(request).mock.calls.some(([url]) => url === `/api/annotations/${apiRecords[0].annotation.id}`)).toBe(true);
+    await wrapper.get("textarea").setValue("恢复后的评论"); await advance(500);
+    expect(apiRecords).toHaveLength(1);
+    expect(apiRecords[0].annotation.body).toBe("恢复后的评论");
+  });
+
+  it("旧来源允许编辑评论，重新定位自动写入当前来源，取消仅结束锚点选择", async () => {
     const old = originalAnnotation(); old.source.sha256 = "b".repeat(64); old.bundle_revision = "old-revision";
     apiRecords = [{ annotation: old, revision: "original-revision" }];
-    const wrapper = await open(); expect(wrapper.text()).toContain("需要重新定位"); await button(wrapper, "编辑");
-    await wrapper.get("textarea").setValue("保留旧锚点"); await wrapper.get(".annotation-draft").trigger("submit"); await flushPromises();
-    let call = vi.mocked(request).mock.calls.filter(([, options]) => options?.method === "PUT").at(-1)!;
-    expect(JSON.parse(String(call[1]?.body)).source.sha256).toBe("b".repeat(64));
-    await button(wrapper, "重新绑定"); await selectSource(wrapper); await wrapper.get(".annotation-draft").trigger("submit"); await flushPromises();
-    call = vi.mocked(request).mock.calls.filter(([, options]) => options?.method === "PUT").at(-1)!;
-    const saved = JSON.parse(String(call[1]?.body)) as Annotation;
-    expect(saved.source.sha256).toBe("a".repeat(64)); expect(saved.bundle_revision).toBe(paper.bundle_revision);
-    expect(Object.keys(saved.source).sort()).toEqual(["attachment_key", "item_key", "library_prefix", "sha256"]);
-    expect(saved.targets[0].exact).toBe("source paragraph");
+    const wrapper = await open(); await button(wrapper, "编辑");
+    await wrapper.get("textarea").setValue("保留旧锚点"); await advance(500);
+    expect(apiRecords[0].annotation.source.sha256).toBe("b".repeat(64));
+    await button(wrapper, "重新绑定");
+    await wrapper.get("textarea").setValue("重新定位时修改评论");
+    await button(wrapper, "取消重新定位"); await advance(500);
+    expect(apiRecords[0].annotation.body).toBe("重新定位时修改评论");
+    expect(apiRecords[0].annotation.source.sha256).toBe("b".repeat(64));
+    await button(wrapper, "重新绑定"); await selectSource(wrapper); await advance(500);
+    expect(apiRecords[0].annotation).toMatchObject({ bundle_revision: paper.bundle_revision, source: { sha256: "a".repeat(64) } });
+    expect(apiRecords[0].annotation.targets[0].exact).toBe("source paragraph");
   });
 
-  it("切换论文立即保存旧草稿，新论文不会覆盖它，回到原论文可恢复", async () => {
-    const wrapper = await open(); await selectSource(wrapper); await wrapper.get("textarea").setValue("尚未保存的第一篇评论");
-    await wrapper.setProps({ paperId: "paper-two" }); await flushPromises();
-    expect(JSON.parse(localStorage.getItem("knowledge-annotation-draft:paper-one")!).annotation.body).toBe("尚未保存的第一篇评论");
+  it("完成与切换论文前提交改动，不在浏览器存储编辑内容", async () => {
+    apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
+    const wrapper = await open(); await button(wrapper, "编辑");
+    await wrapper.get("textarea").setValue("完成时立即写入"); await button(wrapper, "完成");
+    expect(apiRecords[0].annotation.body).toBe("完成时立即写入");
     expect(wrapper.find("textarea").exists()).toBe(false);
-    expect(localStorage.getItem("knowledge-annotation-draft:")).toBeNull();
-    await wrapper.setProps({ paperId: "paper-one" }); await flushPromises();
-    expect((wrapper.get("textarea").element as HTMLTextAreaElement).value).toBe("尚未保存的第一篇评论");
-    expect(wrapper.text()).toContain("已恢复尚未保存的批注草稿。");
+    await button(wrapper, "编辑"); await wrapper.get("textarea").setValue("切换前立即写入");
+    await wrapper.setProps({ paperId: "paper-two" }); await flushPromises();
+    expect(apiRecords[0].annotation.body).toBe("切换前立即写入");
+    expect(wrapper.find("textarea").exists()).toBe(false);
+    expect(localStorage.getItem("knowledge-annotation-draft:paper-one")).toBeNull();
   });
+
+  it("轮询外部变化只暂停冲突批注，确认合并后自动续写", async () => {
+    apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
+    const wrapper = await open(); await button(wrapper, "编辑"); await wrapper.get("textarea").setValue("网页编辑");
+    apiRecords[0] = { annotation: { ...originalAnnotation(), body: "磁盘编辑" }, revision: "disk-version" };
+    const other = { ...originalAnnotation(), id: "another", body: "其他程序新建的批注" };
+    apiRecords.push({ annotation: other, revision: "another-version" });
+    await reader(wrapper).synchronize(); await flushPromises();
+    expect(wrapper.get(".annotation-conflict").text()).toContain("磁盘编辑");
+    expect(wrapper.text()).toContain("其他程序新建的批注");
+    await advance(1000); expect(mutations()).toHaveLength(0);
+    expect(await reader(wrapper).flushPendingEdits()).toBe(false);
+    await wrapper.get("textarea").setValue("手动合并的内容"); await button(wrapper, "确认合并");
+    expect(mutations()[0][1]?.headers).toEqual({ "If-Match": '\"disk-version\"' });
+    expect(apiRecords[0].annotation.body).toBe("其他程序新建的批注");
+    expect(apiRecords.find((item) => item.annotation.id === originalAnnotation().id)?.annotation.body).toBe("手动合并的内容");
+  });
+
+  it("外部删除后保留网页编辑并停止写入，不重新创建文件", async () => {
+    apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
+    const wrapper = await open(); await button(wrapper, "编辑"); await wrapper.get("textarea").setValue("删除前未写入");
+    apiRecords = [];
+    await reader(wrapper).synchronize(); await flushPromises(); await advance(2000);
+    expect(wrapper.get(".annotation-conflict").text()).toContain("批注文件已删除");
+    expect((wrapper.get("textarea").element as HTMLTextAreaElement).value).toBe("删除前未写入");
+    expect(mutations()).toHaveLength(0); expect(mutations("POST")).toHaveLength(0);
+    await button(wrapper, "采用磁盘版本"); expect(reader(wrapper).hasPendingEdits).toBe(false);
+  });
+
+  it("同步正文和批注保留阅读模式，隐藏时暂停、聚焦后刷新", async () => {
+    const wrapper = await open(); await button(wrapper, "英文");
+    apiPaper.bundle_revision = "next-bundle";
+    apiPaper.document.blocks[0].source = "Updated source paragraph.";
+    apiRecords = [{ annotation: originalAnnotation(), revision: "external-revision" }];
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    await advance(1500); expect(wrapper.text()).not.toContain("Updated source paragraph.");
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    window.dispatchEvent(new Event("focus")); await flushPromises();
+    expect(wrapper.get(".paper-article").classes()).toContain("mode-en");
+    expect(wrapper.text()).toContain("Updated source paragraph.");
+    expect(wrapper.text()).toContain("已有评论");
+  });
+  it("加入笔记前提交刚输入的评论，发出的摘录使用最新内容", async () => {
+    apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
+    const wrapper = await open(); await button(wrapper, "编辑");
+    await wrapper.get("textarea").setValue("刚输入还未触发防抖的评论");
+    await button(wrapper, "加入笔记 ↗");
+    expect(mutations()).toHaveLength(1);
+    expect(wrapper.emitted("insertNote")?.[0][0]).toContain("刚输入还未触发防抖的评论");
+  });
+
+  it("同步读取失败可见，恢复同步只清除同步错误", async () => {
+    apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
+    const wrapper = await open(); await button(wrapper, "编辑");
+    vi.mocked(request).mockImplementation(async (url, options) => {
+      if (options?.method === "PUT") throw new Error("磁盘写入失败");
+      if (url.includes("/api/annotations?")) throw new Error("外部 JSON 格式错误");
+      return await mockApi(url, options);
+    });
+    await wrapper.get("textarea").setValue("仍在网页中的评论");
+    expect(await reader(wrapper).flushPendingEdits()).toBe(false);
+    await reader(wrapper).synchronize(); await flushPromises();
+    expect(wrapper.text()).toContain("批注同步失败：外部 JSON 格式错误");
+    vi.mocked(request).mockImplementation(mockApi as typeof request);
+    await reader(wrapper).synchronize(); await flushPromises();
+    expect(wrapper.text()).not.toContain("批注同步失败");
+    expect(wrapper.text()).toContain("磁盘写入失败");
+  });
+
+  it("合并只修改评论时采用磁盘上的新锚点和来源", async () => {
+    apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
+    const wrapper = await open(); await button(wrapper, "编辑");
+    await wrapper.get("textarea").setValue("网页新评论");
+    const remote = originalAnnotation();
+    remote.targets[0] = { ...remote.targets[0], exact: "source paragraph", start: 2, end: 18 };
+    remote.bundle_revision = "externally-rebound";
+    apiRecords = [{ annotation: remote, revision: "rebound-version" }];
+    await reader(wrapper).synchronize(); await flushPromises(); await button(wrapper, "确认合并");
+    expect(apiRecords[0].annotation.body).toBe("网页新评论");
+    expect(apiRecords[0].annotation.targets).toEqual(remote.targets);
+    expect(apiRecords[0].annotation.bundle_revision).toBe("externally-rebound");
+  });
+
+  it("bundle更新时暂停待写入内容，确认正文后仅评论修改可保留旧锚点写入", async () => {
+    apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
+    const wrapper = await open(); await button(wrapper, "编辑");
+    await wrapper.get("textarea").setValue("保留原锚点的评论");
+    apiPaper.bundle_revision = "updated-bundle";
+    apiPaper.document.blocks[0].source = "完全更新后的正文";
+    await reader(wrapper).synchronize(); await flushPromises();
+    expect(reader(wrapper).hasPendingEdits).toBe(true);
+    expect(await reader(wrapper).flushPendingEdits()).toBe(false);
+    await advance(500); expect(mutations()).toHaveLength(0);
+    await button(wrapper, "查看更新后的正文"); await advance(500);
+    expect(apiRecords[0].annotation.body).toBe("保留原锚点的评论");
+    expect(apiRecords[0].annotation.bundle_revision).toBe(paper.bundle_revision);
+  });
+
+  it("新建请求未成功且bundle变化后要求重新定位，不用旧目标自动提交", async () => {
+    const wrapper = await open(); await selectSource(wrapper);
+    vi.mocked(request).mockImplementation(async (url, options) => {
+      if (options?.method === "POST") throw new Error("网络中断");
+      return await mockApi(url, options);
+    });
+    await button(wrapper, "添加批注");
+    apiPaper.bundle_revision = "updated-bundle";
+    await reader(wrapper).synchronize(); await flushPromises();
+    await button(wrapper, "查看更新后的正文");
+    expect(wrapper.text()).toContain("请重新选择批注位置");
+    vi.mocked(request).mockImplementation(mockApi as typeof request);
+    await advance(1000); expect(mutations("POST")).toHaveLength(1);
+    await selectSource(wrapper); await advance(500);
+    expect(apiRecords[0].annotation.bundle_revision).toBe("updated-bundle");
+  });
+
+  it("切换论文写入失败时同步仍绑定正在显示的论文", async () => {
+    apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
+    const wrapper = await open(); await button(wrapper, "编辑"); await wrapper.get("textarea").setValue("无法提交的评论");
+    vi.mocked(request).mockImplementation(async (url, options) => {
+      if (options?.method === "PUT") throw new Error("网络中断");
+      return await mockApi(url, options);
+    });
+    await wrapper.setProps({ paperId: "paper-two" }); await flushPromises();
+    vi.mocked(request).mockClear();
+    await reader(wrapper).synchronize(); await flushPromises();
+    expect(vi.mocked(request).mock.calls.some(([url]) => url.includes("paper-two"))).toBe(false);
+    expect(vi.mocked(request).mock.calls.some(([url]) => url.includes("paper-one"))).toBe(true);
+  });
+
+  it("删除期间禁用编辑并等待删除结束后才允许离开，没有并行写入", async () => {
+    apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
+    const wrapper = await open(); await button(wrapper, "编辑");
+    let release!: () => void;
+    vi.mocked(request).mockImplementation(async (url, options) => {
+      if (options?.method === "DELETE") return await new Promise<void>((resolve) => { release = resolve; });
+      return await mockApi(url, options);
+    });
+    await button(wrapper, "删除"); await button(wrapper, "确认删除");
+    expect(wrapper.get("textarea").attributes("disabled")).toBeDefined();
+    expect(wrapper.get('input[value="green"]').attributes("disabled")).toBeDefined();
+    let completed = false;
+    const navigation = reader(wrapper).flushPendingEdits().then((ok) => { completed = ok; });
+    await advance(1000);
+    expect(completed).toBe(false);
+    expect(mutations()).toHaveLength(0);
+    release(); await navigation; await flushPromises();
+    expect(completed).toBe(true);
+    expect(wrapper.find("textarea").exists()).toBe(false);
+    expect(reader(wrapper).hasPendingEdits).toBe(false);
+  });
+
+  it("本地补入和移除源PDF后自动更新原PDF视图的可用性", async () => {
+    const wrapper = await open(); await button(wrapper, "原 PDF");
+    expect(wrapper.text()).toContain("原 PDF 暂不可用");
+    let available = true;
+    vi.mocked(request).mockImplementation(async (url, options) => {
+      if (url.endsWith("/pdf-status")) return available ? { available: true, sha256: paper.document.source.sha256 } : { available: false, reason: "本地源 PDF 已移除" };
+      return await mockApi(url, options);
+    });
+    await reader(wrapper).synchronize(); await flushPromises();
+    expect(wrapper.text()).toContain("PDF 阅读器");
+    available = false;
+    await advance(1500);
+    expect(wrapper.text()).toContain("本地源 PDF 已移除");
+    expect(wrapper.text()).not.toContain("PDF 阅读器");
+  });
+
+  it("撤回尚未写入的修改后恢复已自动保存状态，不产生无变化写入", async () => {
+    apiRecords = [{ annotation: originalAnnotation(), revision: "original-revision" }];
+    const wrapper = await open(); await button(wrapper, "编辑");
+    await wrapper.get("textarea").setValue("临时改动");
+    expect(wrapper.get(".annotation-save-state").text()).toBe("等待自动保存");
+    await wrapper.get("textarea").setValue("已有评论");
+    expect(wrapper.get(".annotation-save-state").text()).toBe("已自动保存");
+    await advance(2500);
+    expect(mutations()).toHaveLength(0);
+    expect(reader(wrapper).hasPendingEdits).toBe(false);
+  });
+
 });

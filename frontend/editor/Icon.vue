@@ -13,7 +13,6 @@ const paths: Record<string, string[]> = {
   grid: ['M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z'],
   edit: ['M14 5l5 5M4 20l5-1L21 7l-5-5L4 14z'],
   eye: ['M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7', 'M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0'],
-  save: ['M5 3h12l4 4v14H3V3z', 'M7 3v6h10V3M7 21v-8h10v8'],
   check: ['M5 12l4 4L19 6'],
   link: ['M10 14l4-4', 'M7 16l-2 2a3 3 0 0 0 4 4l4-4a3 3 0 0 0 0-4', 'M17 8l2-2a3 3 0 0 0-4-4l-4 4a3 3 0 0 0 0 4'],
   list: ['M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01'],

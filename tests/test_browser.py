@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import socket
 import threading
@@ -124,7 +125,7 @@ def pdf_browser_scenario(
     return browser_scenario
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def chromium_browser() -> Iterator[Browser]:
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
@@ -192,10 +193,7 @@ def assert_highlight_alignment(page: Page, language: str, exact: str) -> None:
     )
 
 
-def save_document(page: Page) -> None:
-    with page.expect_response(lambda response: "/api/documents?" in response.url and response.request.method == "PUT") as saved:
-        page.get_by_label("Markdown 源码", exact=True).press("Control+s")
-    assert saved.value.status == 200
+def wait_document_saved(page: Page) -> None:
     expect(page.locator(".save-state")).to_have_text("已保存")
 
 
@@ -258,7 +256,7 @@ def test_sidebar_directory_scrolls_independently(
     assert_no_horizontal_overflow(page)
 
 
-def test_document_read_directory_edit_draft_and_search(browser_scenario: BrowserScenario, browser_page: Page) -> None:
+def test_document_read_directory_autosave_and_search(browser_scenario: BrowserScenario, browser_page: Page) -> None:
     scenario, page = browser_scenario, browser_page
     note = scenario.root / "notes" / "papers" / "reading.md"
     original = note.read_bytes()
@@ -283,23 +281,23 @@ def test_document_read_directory_edit_draft_and_search(browser_scenario: Browser
     editor.press("Control+End")
     page.keyboard.insert_text("\n已保存的研究结论。\n")
     expect(page.locator(".markdown-document")).to_contain_text("已保存的研究结论。")
-    save_document(page)
+    wait_document_saved(page)
     saved_content = note.read_text(encoding="utf-8")
     assert saved_content.startswith(original.decode())
     assert "已保存的研究结论。" in saved_content
 
     editor.press("Control+End")
-    page.keyboard.insert_text("\n只在浏览器中的草稿。\n")
-    expect(page.locator(".save-state")).to_have_text("草稿未保存")
-    assert note.read_text(encoding="utf-8") == saved_content
+    page.keyboard.insert_text("\n自动写入的补充内容。\n")
+    wait_document_saved(page)
+    assert "自动写入的补充内容。" in note.read_text(encoding="utf-8")
     page.reload()
-    expect(page.locator(".draft-banner")).to_contain_text("已恢复此浏览器中尚未保存的草稿")
-    expect(page.get_by_label("Markdown 源码", exact=True)).to_contain_text("只在浏览器中的草稿。")
-    assert note.read_text(encoding="utf-8") == saved_content
+    expect(page.locator(".markdown-document")).to_contain_text("自动写入的补充内容。")
+    expect(page.get_by_role("button", name="保存", exact=True)).to_have_count(0)
+    page.get_by_role("button", name="编辑", exact=True).click()
+    expect(page.get_by_label("Markdown 源码", exact=True)).to_contain_text("自动写入的补充内容。")
     page.set_viewport_size({"width": 1024, "height": 768})
     assert_no_horizontal_overflow(page)
     page.screenshot(path="/tmp/knowledge-web-editor-1024.png", full_page=True)
-    save_document(page)
 
     page.locator(".search-trigger").click()
     page.get_by_role("textbox", name="搜索知识、论文与批注", exact=True).fill("研究结论")
@@ -328,26 +326,27 @@ def test_template_creation_and_external_save_conflict(browser_scenario: BrowserS
     editor.press("Control+End")
     page.keyboard.insert_text("\n浏览器中待合并的内容。\n")
     note.write_text(created + "\n外部编辑器的修改。\n", encoding="utf-8")
-    editor.press("Control+s")
     conflict = page.get_by_role("dialog", name="文件已有新的修改")
     expect(conflict).to_be_visible()
     expect(conflict.locator(".conflict-columns pre")).to_contain_text("外部编辑器的修改。")
-    merged_editor = conflict.get_by_label("合并后的草稿", exact=True)
+    merged_editor = conflict.get_by_label("合并后的内容", exact=True)
     expect(merged_editor).to_contain_text("浏览器中待合并的内容。")
     merged_editor.click()
     merged_editor.press("Control+End")
     page.keyboard.insert_text("\n外部编辑器的修改。\n")
-    conflict.get_by_role("button", name="已核对，采用当前版本", exact=True).click()
-    save_document(page)
+    conflict.get_by_role("button", name="确认合并", exact=True).click()
+    wait_document_saved(page)
     merged = note.read_text(encoding="utf-8")
     assert "浏览器中待合并的内容。" in merged and "外部编辑器的修改。" in merged
 
 
-def save_paper_annotation(page: Page, method: str = "POST") -> None:
-    with page.expect_response(lambda response: "/api/annotations" in response.url and response.request.method == method) as saved:
-        page.get_by_role("button", name="保存批注", exact=True).click()
-    assert saved.value.status in {200, 201}, saved.value.text()
-    expect(page.locator(".panel-message")).to_have_text("批注已保存。")
+def wait_annotation_saved(page: Page) -> None:
+    expect(page.locator(".annotation-save-state")).to_have_text("已自动保存")
+
+
+def add_selected_annotation(page: Page) -> None:
+    page.get_by_role("button", name="添加批注", exact=True).click()
+    expect(page.locator(".annotation-edit")).to_be_visible()
 
 
 @pytest.mark.parametrize("language,exact", [("zh-CN", "示例文字"), ("en", "Example text")])
@@ -361,9 +360,11 @@ def test_annotation_roundtrip_edit_export_delete(
     }
     page.goto(f"{scenario.url}/?paper={scenario.bundle.paper_id}&lang={language}")
     select_paper_text(page, language, exact)
-    expect(page.locator(".annotation-draft blockquote")).to_have_text(exact)
+    expect(page.locator(".annotation-card")).to_have_count(0)
+    add_selected_annotation(page)
+    expect(page.locator(".annotation-edit blockquote")).to_have_text(exact)
     page.get_by_label("评论", exact=True).fill("需要复核实验的比较条件。")
-    save_paper_annotation(page)
+    wait_annotation_saved(page)
     card = page.locator(".annotation-card")
     expect(card).to_have_count(1)
     expect(card.locator(".annotation-body")).to_have_text("需要复核实验的比较条件。")
@@ -379,7 +380,7 @@ def test_annotation_roundtrip_edit_export_delete(
     card.get_by_role("button", name="编辑", exact=True).click()
     page.get_by_label("评论", exact=True).fill("已核对标签和数据划分。")
     page.get_by_label("绿色", exact=True).check()
-    save_paper_annotation(page, "PUT")
+    wait_annotation_saved(page)
     expect(card.locator(".annotation-body")).to_have_text("已核对标签和数据划分。")
     expect(page.locator(".highlight-layer .highlight-green").first).to_be_visible()
     page.get_by_role("button", name="英文" if language == "zh-CN" else "中文", exact=True).click()
@@ -392,14 +393,12 @@ def test_annotation_roundtrip_edit_export_delete(
     page.screenshot(path=f"/tmp/knowledge-web-paper-{language}-1024.png", full_page=True)
 
     destination = scenario.root / "notes" / "papers" / "reading.md"
-    before_insert = destination.read_text(encoding="utf-8")
     card.get_by_role("button", name="加入笔记 ↗", exact=True).click()
     dialog = page.get_by_role("dialog", name="将摘录加入笔记")
     dialog.get_by_label("目标笔记", exact=False).select_option("notes/papers/reading.md")
-    dialog.get_by_role("button", name="加入草稿", exact=True).click()
+    dialog.get_by_role("button", name="加入笔记", exact=True).click()
     expect(page.get_by_label("Markdown 源码", exact=True)).to_contain_text("已核对标签和数据划分。")
-    assert destination.read_text(encoding="utf-8") == before_insert
-    save_document(page)
+    wait_document_saved(page)
     saved = destination.read_text(encoding="utf-8")
     assert f"../../library/papers/{scenario.bundle.paper_id}/paper.{language}.md#block-b0001" in saved
     assert f"../../annotations/{annotation_id}.json" in saved
@@ -434,8 +433,9 @@ def test_changed_translation_requires_rebinding(browser_scenario: BrowserScenari
     scenario, page = browser_scenario, browser_page
     page.goto(f"{scenario.url}/?paper={scenario.bundle.paper_id}&lang=zh-CN")
     select_paper_text(page, "zh-CN", "示例文字")
+    add_selected_annotation(page)
     page.get_by_label("评论", exact=True).fill("保留原摘录，等待核对新版。")
-    save_paper_annotation(page)
+    wait_annotation_saved(page)
     card = page.locator(".annotation-card")
     expect(card).to_have_count(1)
     annotation_id = card.get_attribute("data-annotation-id")
@@ -443,7 +443,6 @@ def test_changed_translation_requires_rebinding(browser_scenario: BrowserScenari
 
     scenario.bundle.translations[1].target = "包含 URL https://example.org/ 和公式 $x$ 的修订说明。"
     publish_bundle(scenario.directory, scenario.bundle)
-    page.reload()
     expect(card.locator(".orphan-label")).to_have_text("需要重新定位")
     expect(card.locator("blockquote")).to_have_text("示例文字")
     expect(card.locator(".annotation-body")).to_have_text("保留原摘录，等待核对新版。")
@@ -451,7 +450,7 @@ def test_changed_translation_requires_rebinding(browser_scenario: BrowserScenari
     expect(card.get_by_role("button", name="加入笔记 ↗", exact=True)).to_be_disabled()
     card.get_by_role("button", name="重新绑定", exact=True).click()
     select_paper_text(page, "zh-CN", "修订说明")
-    save_paper_annotation(page, "PUT")
+    wait_annotation_saved(page)
     expect(card.locator(".orphan-label")).to_have_count(0)
     expect(card.locator("blockquote")).to_have_text("修订说明")
     expect(page.locator(".highlight-layer span").first).to_be_visible()
@@ -465,7 +464,6 @@ def test_appearance_preserves_editor_history_and_persists(browser_scenario: Brow
     scenario, page = browser_scenario, browser_page
     note = scenario.root / "notes" / "papers" / "reading.md"
     note.write_text(note.read_text(encoding="utf-8") + "\n[验收链接](https://example.org/)\n", encoding="utf-8")
-    original = note.read_bytes()
     page.goto(f"{scenario.url}/?doc=notes%2Fpapers%2Freading.md")
     page.get_by_role("button", name="编辑", exact=True).click()
     editor = page.get_by_label("Markdown 源码", exact=True)
@@ -475,7 +473,7 @@ def test_appearance_preserves_editor_history_and_persists(browser_scenario: Brow
     search_button_font = page.locator(".cm-search .cm-button").first.evaluate("element => getComputedStyle(element).fontSize")
     page.locator(".cm-search [name=close]").click()
     editor.press("Control+End")
-    marker = "未保存的外观验收草稿。"
+    marker = "外观验收内容。"
     page.keyboard.insert_text(f"\n{marker}")
     editor.press("Shift+Home")
     selection = page.evaluate("window.getSelection().toString()")
@@ -506,7 +504,7 @@ def test_appearance_preserves_editor_history_and_persists(browser_scenario: Brow
     expect(page.locator(".markdown-document")).to_have_css("font-size", "28px")
     expect(page.locator(".cm-content")).to_have_css("font-size", "24px")
     expect(page.locator(".main-nav button").first).to_have_css("font-size", navigation_font)
-    expect(page.locator(".save-state")).to_have_text("草稿未保存")
+    wait_document_saved(page)
     editor.focus()
     page.wait_for_function("expected => window.getSelection()?.toString() === expected", arg=selection)
     editor.press("Control+z")
@@ -516,11 +514,12 @@ def test_appearance_preserves_editor_history_and_persists(browser_scenario: Brow
     editor.press("Control+f")
     expect(page.locator(".cm-search .cm-button").first).to_have_css("font-size", search_button_font)
     page.locator(".cm-search [name=close]").click()
-    assert note.read_bytes() == original
+    wait_document_saved(page)
+    assert marker in note.read_text(encoding="utf-8")
 
     page.reload()
+    page.get_by_role("button", name="编辑", exact=True).click()
     expect(editor).to_contain_text(marker)
-    expect(page.locator(".draft-banner")).to_contain_text("已恢复此浏览器中尚未保存的草稿")
     expect(page.locator(".markdown-document")).to_have_css("font-size", "28px")
     expect(page.locator(".cm-content")).to_have_css("font-size", "24px")
     expect(page.locator(".main-stage")).to_have_css("background-color", "rgb(243, 240, 232)")
@@ -549,7 +548,7 @@ def test_appearance_preserves_editor_history_and_persists(browser_scenario: Brow
     expect(editor).to_contain_text(marker)
     expect(page.locator(".markdown-document")).to_have_css("font-size", "17px")
     expect(page.locator(".cm-content")).to_have_css("font-size", "13px")
-    assert note.read_bytes() == original
+    assert marker in note.read_text(encoding="utf-8")
 
 
 def test_appearance_reflows_paper_highlights_and_ignores_legacy_size(
@@ -572,8 +571,9 @@ def test_appearance_reflows_paper_highlights_and_ignores_legacy_size(
     page.goto(f"{scenario.url}/?paper={scenario.bundle.paper_id}&lang=zh-CN")
     expect(page.locator(".paper-article")).to_have_css("font-size", "20px")
     select_paper_text(page, "zh-CN", "示例文字")
+    add_selected_annotation(page)
     page.get_by_label("评论", exact=True).fill("字号变化后仍对应同一段原文。")
-    save_paper_annotation(page)
+    wait_annotation_saved(page)
     card = page.locator(".annotation-card")
     annotation_id = card.get_attribute("data-annotation-id")
     assert annotation_id
@@ -603,15 +603,17 @@ def test_appearance_reflows_paper_highlights_and_ignores_legacy_size(
     assert annotation_file.read_bytes() == annotation_bytes
 
     select_paper_text(page, "zh-CN", "示例文字")
-    page.get_by_label("评论", exact=True).fill("尚未保存的个性化验收批注。")
+    add_selected_annotation(page)
+    page.get_by_label("评论", exact=True).fill("个性化验收批注。")
     dialog = open_appearance(page)
     dialog.get_by_role("button", name="暖纸", exact=True).click()
     dialog.get_by_label("阅读字号", exact=True).fill("24")
     dialog.get_by_label("阅读字号", exact=True).press("Tab")
     dialog.get_by_role("button", name="关闭个性化设置", exact=True).click()
-    expect(page.get_by_label("评论", exact=True)).to_have_value("尚未保存的个性化验收批注。")
-    expect(page.locator(".annotation-draft blockquote")).to_have_text("示例文字")
-    assert annotation_file.read_bytes() == annotation_bytes
+    expect(page.get_by_label("评论", exact=True)).to_have_value("个性化验收批注。")
+    expect(page.locator(".annotation-edit blockquote")).to_have_text("示例文字")
+    wait_annotation_saved(page)
+    expect(page.locator(".annotation-card")).to_have_count(2)
 
 
 def test_appearance_keeps_pdf_canvas_and_text_scale(pdf_browser_scenario: BrowserScenario, browser_page: Page) -> None:
@@ -656,3 +658,58 @@ def test_appearance_keeps_pdf_canvas_and_text_scale(pdf_browser_scenario: Browse
     assert_no_horizontal_overflow(page)
     assert page.locator(".pdf-viewer").evaluate(snapshot_script) == before
     page.screenshot(path="/tmp/knowledge-web-appearance-pdf-1024.png", full_page=True)
+
+
+def test_external_document_changes_update_without_reload(
+    browser_scenario: BrowserScenario, browser_page: Page,
+) -> None:
+    scenario, page = browser_scenario, browser_page
+    note = scenario.root / "notes" / "papers" / "reading.md"
+    page.goto(f"{scenario.url}/?doc=notes%2Fpapers%2Freading.md")
+    expect(page.locator(".markdown-document")).to_contain_text("这是浏览器验收的原始笔记。")
+    page.get_by_role("button", name="编辑", exact=True).click()
+    note.write_text("---\n标题: 外部修改的标题\n---\n# 外部修改的标题\n\n外部写入的正文。\n", encoding="utf-8")
+    expect(page.get_by_label("Markdown 源码", exact=True)).to_contain_text("外部写入的正文。", timeout=3500)
+    expect(page.locator(".breadcrumb strong")).to_have_text("外部修改的标题", timeout=3500)
+    new_note = scenario.root / "inbox" / "external.md"
+    new_note.parent.mkdir(exist_ok=True)
+    new_note.write_text("# 外部新建的条目\n", encoding="utf-8")
+    added = page.locator(".tree-file[title='inbox/external.md']")
+    expect(added).to_have_count(1, timeout=3500)
+    renamed = new_note.with_name("renamed.md")
+    new_note.rename(renamed)
+    expect(added).to_have_count(0, timeout=3500)
+    expect(page.locator(".tree-file[title='inbox/renamed.md']")).to_have_count(1, timeout=3500)
+    renamed.unlink()
+    expect(page.locator(".tree-file[title='inbox/renamed.md']")).to_have_count(0, timeout=3500)
+    note.unlink()
+    expect(page.get_by_role("alert")).to_contain_text("删除", timeout=3500)
+    assert not note.exists()
+
+
+def test_external_annotation_changes_update_without_reload(
+    browser_scenario: BrowserScenario, browser_page: Page,
+) -> None:
+    scenario, page = browser_scenario, browser_page
+    page.goto(f"{scenario.url}/?paper={scenario.bundle.paper_id}&lang=zh-CN")
+    select_paper_text(page, "zh-CN", "示例文字")
+    expect(page.locator(".annotation-card")).to_have_count(0)
+    assert not list((scenario.root / "annotations").glob("*.json"))
+    add_selected_annotation(page)
+    page.get_by_label("评论", exact=True).fill("自动保存的评论。")
+    wait_annotation_saved(page)
+    page.get_by_role("button", name="完成", exact=True).click()
+    card = page.locator(".annotation-card")
+    annotation_id = card.get_attribute("data-annotation-id")
+    assert annotation_id
+    path = scenario.root / "annotations" / f"{annotation_id}.json"
+    annotation = json.loads(path.read_text(encoding="utf-8"))
+    annotation["body"] = "外部修改的评论。"
+    annotation["color"] = "green"
+    path.write_text(json.dumps(annotation, ensure_ascii=False), encoding="utf-8")
+    expect(card.locator(".annotation-body")).to_have_text("外部修改的评论。", timeout=3500)
+    expect(page.locator(".highlight-layer .highlight-green").first).to_be_visible(timeout=3500)
+    path.unlink()
+    expect(card).to_have_count(0, timeout=3500)
+    expect(page.locator(".highlight-layer span")).to_have_count(0)
+    assert not path.exists()

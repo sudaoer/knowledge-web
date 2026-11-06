@@ -45,4 +45,6 @@
 
 `DocumentStore` 管理文档原文、文件版本和授权资源，`PaperStore` 提供经验证的论文快照与 PDF，`AnnotationStore` 保存独立批注文件。SQLite 搜索数据完全由这些内容重建。
 
-论文组件向主应用发出 `insertNote(markdown,paperId)`，其中链接以知识库根为基准；主应用在用户选择目标笔记后转换为该文件的相对路径并加入草稿。
+论文组件向主应用发出 `insertNote(markdown,paperId)`，其中链接以知识库根为基准；主应用在用户选择目标笔记后转换为该文件的相对路径并自动写入文件。
+
+文档及批注编辑使用现有写入接口自动保存，继续通过 `If-Match` 校验版本。`PaperReader` 暴露 `flushPendingEdits(): Promise<boolean>` 和 `hasPendingEdits`，供主应用在导航前等待写入、在离开页面前检查未完成修改。前端每 1.5 秒轮询已有读取接口，仅版本变化时更新界面；页面隐藏时暂停轮询，聚焦后立即同步。

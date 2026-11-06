@@ -1,34 +1,3 @@
-export interface Draft {
-  revision: string;
-  base: string;
-  content: string;
-  updatedAt: string;
-}
-
-export function draftKey(workspace: string, path: string): string {
-  return `knowledge-web:draft:${encodeURIComponent(workspace)}:${encodeURIComponent(path)}`;
-}
-
-export function readDraft(workspace: string, path: string, storage: Storage = localStorage): Draft | null {
-  try {
-    const value = JSON.parse(storage.getItem(draftKey(workspace, path)) ?? 'null') as Partial<Draft> | null;
-    if (value && typeof value.revision === 'string' && typeof value.base === 'string'
-      && typeof value.content === 'string' && typeof value.updatedAt === 'string') return value as Draft;
-  } catch { /* 无法读取的草稿不覆盖文件。 */ }
-  return null;
-}
-
-export function saveDraft(workspace: string, path: string, draft: Draft, storage: Storage = localStorage): boolean {
-  try {
-    storage.setItem(draftKey(workspace, path), JSON.stringify(draft));
-    return true;
-  } catch { return false; }
-}
-
-export function removeDraft(workspace: string, path: string, storage: Storage = localStorage): void {
-  try { storage.removeItem(draftKey(workspace, path)); } catch { /* 写入文件成功不受浏览器存储限制影响。 */ }
-}
-
 export function relativePath(fromFile: string, target: string): string {
   const from = fromFile.split('/').slice(0, -1);
   const to = target.split('/');

@@ -9,7 +9,7 @@ import { markdown } from '@codemirror/lang-markdown';
 import { getColorScheme, useAppearance } from '../appearance';
 
 const props = withDefaults(defineProps<{ modelValue: string; readonly?: boolean; label?: string }>(), { readonly: false, label: 'Markdown 源码' });
-const emit = defineEmits<{ 'update:modelValue': [value: string]; save: [] }>();
+const emit = defineEmits<{ 'update:modelValue': [value: string] }>();
 const { settings } = useAppearance();
 const host = ref<HTMLDivElement>();
 const appearance = new Compartment();
@@ -65,7 +65,7 @@ function mountEditor(): void {
       EditorView.lineWrapping,
       EditorState.readOnly.of(props.readonly),
       EditorView.contentAttributes.of({ 'aria-label': props.label, spellcheck: 'false' }),
-      keymap.of([{ key: 'Mod-s', preventDefault: true, run: () => { emit('save'); return true; } }]),
+      keymap.of([{ key: 'Mod-s', preventDefault: true, run: () => true }]),
       EditorView.updateListener.of(update => {
         if (update.docChanged && !replacing) emit('update:modelValue', update.state.doc.toString());
       }),

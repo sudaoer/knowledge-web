@@ -134,7 +134,7 @@ class AnnotationStore:
                 expected = expected_revision(revision)
                 old = self.read(annotation.id)
                 if old["revision"] != expected:
-                    raise HTTPException(412, "批注已在其他页面修改，请保留草稿并重新加载")
+                    raise HTTPException(412, "批注已在其他页面修改，请保留当前编辑并核对最新版本")
                 previous = Annotation.model_validate(old["annotation"])
                 if annotation.created_at != previous.created_at:
                     raise HTTPException(422, "不能修改批注创建时间")

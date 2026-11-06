@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
 
 import pytest
-from playwright.sync_api import Browser, Page, expect, sync_playwright
+from playwright.sync_api import Page, expect
 
 from knowledge_web.paper_models import BundleTranslation, DocumentBlock, Segment
 from test_browser import (
@@ -13,19 +12,12 @@ from test_browser import (
     assert_no_horizontal_overflow,
     browser_page as browser_page,
     browser_scenario as browser_scenario,
-    save_paper_annotation,
+    chromium_browser as chromium_browser,
+    wait_annotation_saved,
 )
 from test_papers import publish_bundle
 
 pytestmark = pytest.mark.browser
-
-
-@pytest.fixture
-def chromium_browser() -> Iterator[Browser]:
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        yield browser
-        browser.close()
 
 
 @pytest.mark.parametrize("width", [1440, 1024])
@@ -67,9 +59,9 @@ def test_algorithm_formulas_languages_and_annotations(
     ) > 0
     assert_no_horizontal_overflow(page)
     block.get_by_role("button", name="整块批注", exact=True).click()
-    expect(page.locator(".annotation-draft blockquote")).to_contain_text("算法 1：迭代自训练。")
+    expect(page.locator(".annotation-edit blockquote")).to_contain_text("算法 1：迭代自训练。")
     page.get_by_label("评论", exact=True).fill("核对算法更新公式。")
-    save_paper_annotation(page)
+    wait_annotation_saved(page)
     card = page.locator(".annotation-card")
     expect(card).to_have_count(1)
     annotation_id = card.get_attribute("data-annotation-id")

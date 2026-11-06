@@ -23,9 +23,9 @@ const bundle = shallowRef<PaperBundle | null>(null);
 const records = ref<AnnotationRecord[]>([]);
 const regions = shallowRef<Region[]>([]);
 const loading = ref(true);
-const loadedPaperId = ref("");
 const loadError = ref("");
 const panelError = ref("");
+const syncError = ref("");
 const message = ref("");
 const pdfStatus = ref<PdfStatus | null>(null);
 const view = ref<"html" | "pdf">("html");
@@ -45,9 +45,25 @@ const currentPage = ref(1);
 const progress = ref(0);
 const imageDialog = ref<{ src: string; alt: string } | null>(null);
 const deleteId = ref("");
+const deletingId = ref("");
 const saving = ref(false);
-interface Draft { annotation: Annotation; revision?: string; rebinding?: boolean }
-const draft = ref<Draft | null>(null);
+interface AnnotationEdit { annotation: Annotation; base: Annotation | null; revision?: string; rebinding?: boolean; creationUncertain?: boolean; creationSubmitted?: Annotation }
+const annotationEdit = ref<AnnotationEdit | null>(null);
+const selectionTargets = ref<AnnotationTarget[]>([]);
+const editConflict = ref<{ record: AnnotationRecord | null; reason: string } | null>(null);
+const pendingBundle = shallowRef<PaperBundle | null>(null);
+const saveState = ref("已自动保存");
+const cloneAnnotation = (value: Annotation): Annotation => JSON.parse(JSON.stringify(value)) as Annotation;
+function annotationContent(value: Annotation): string { const { updated_at: _updatedAt, ...content } = value; return JSON.stringify(content); }
+function anchorContent(value: Annotation): string { return JSON.stringify([value.paper_id, value.bundle_revision, value.source, value.targets]); }
+const editChanged = computed(() => !!annotationEdit.value && (!annotationEdit.value.base || annotationContent(annotationEdit.value.annotation) !== annotationContent(annotationEdit.value.base)));
+const hasPendingEdits = computed(() => saving.value || editChanged.value || !!annotationEdit.value?.rebinding || !!editConflict.value || !!pendingBundle.value);
+let activeSave: Promise<boolean> | null = null;
+let maximumSaveTimer = 0;
+let syncTimer = 0;
+let syncRunning = false;
+let syncController: AbortController | undefined;
+let mutationEpoch = 0;
 const colors: { value: AnnotationColor; name: string }[] = [{ value: "yellow", name: "黄色" }, { value: "green", name: "绿色" }, { value: "blue", name: "蓝色" }, { value: "pink", name: "粉色" }];
 const languages: Language[] = ["zh-CN", "en"];
 interface HighlightRect { left: number; top: number; width: number; height: number; color: AnnotationColor; block: boolean; id: string }
@@ -76,7 +92,6 @@ const positionKey = computed(() => {
   const source = bundle.value?.document.source;
   return source ? `knowledge-reading:${source.library_prefix}:${source.item_key}:${source.attachment_key}` : "";
 });
-const draftKey = computed(() => `knowledge-annotation-draft:${loadedPaperId.value}`);
 
 function isOrphaned(record: ResolvedRecord): boolean { return record.resolutions.some((item) => item.status === "orphaned"); }
 function visible(language: Language): boolean { return mode.value === "bilingual" || mode.value === language; }
@@ -87,29 +102,26 @@ function sourceIdentity() {
   return { library_prefix: source.library_prefix, item_key: source.item_key, attachment_key: source.attachment_key, sha256: source.sha256 };
 }
 
-async function refreshAnnotations(): Promise<void> {
-  const id = props.paperId;
-  const next = await request<AnnotationRecord[]>(`/api/annotations?paper_id=${encodeURIComponent(id)}`);
-  if (props.paperId === id) records.value = next;
-}
-
 async function load(): Promise<void> {
   const current = ++generation;
   observer?.disconnect();
   loading.value = true;
   loadError.value = "";
+  syncError.value = "";
   panelError.value = "";
   message.value = "";
   bundle.value = null;
   records.value = [];
   regions.value = [];
-  draft.value = null;
+  annotationEdit.value = null;
+  editConflict.value = null;
+  selectionTargets.value = [];
+  pendingBundle.value = null;
   pdfStatus.value = null;
   rectangles.value = [];
   blockFilter.value = "";
   selectedId.value = "";
   const id = props.paperId;
-  loadedPaperId.value = id;
   const results = await Promise.allSettled([
     request<PaperBundle>(`/api/papers/${encodeURIComponent(id)}`),
     request<AnnotationRecord[]>(`/api/annotations?paper_id=${encodeURIComponent(id)}`),
@@ -129,8 +141,6 @@ async function load(): Promise<void> {
     saved = JSON.parse(localStorage.getItem(positionKey.value) || "{}");
     if (!props.initialLanguage && ["en", "zh-CN", "bilingual"].includes(saved.mode ?? "")) mode.value = saved.mode!;
     if (saved.view === "pdf" && !props.annotationId && !location.hash) view.value = "pdf";
-    const restored = JSON.parse(localStorage.getItem(draftKey.value) || "null") as Draft | null;
-    if (restored?.annotation?.schema_version === 1 && Array.isArray(restored.annotation.targets)) { draft.value = restored; message.value = "已恢复尚未保存的批注草稿。"; }
   } catch { /* 无法读取浏览器存储时使用当前阅读设置。 */ }
   loading.value = false;
   await nextTick();
@@ -167,9 +177,9 @@ function drawHighlights(): void {
     const rects = whole ? [element.getBoundingClientRect()] : range && typeof range.getClientRects === "function" ? [...range.getClientRects()] : [];
     for (const rect of rects) if (rect.width > 0 && rect.height > 0) next.push({ left: rect.left - base.left, top: rect.top - base.top, width: rect.width, height: rect.height, color, block: whole, id });
   };
-  for (const record of resolved.value) for (const resolution of record.resolutions) draw(resolution, record.annotation.color, record.annotation.id);
-  if (draft.value && bundle.value && !draft.value.rebinding) {
-    for (const resolution of resolveAnnotation(draft.value.annotation, bundle.value.document.source, bundle.value.bundle_revision, regions.value)) draw(resolution, draft.value.annotation.color, "draft");
+  for (const record of resolved.value) if (record.annotation.id !== annotationEdit.value?.annotation.id) for (const resolution of record.resolutions) draw(resolution, record.annotation.color, record.annotation.id);
+  if (annotationEdit.value && bundle.value && !annotationEdit.value.rebinding) {
+    for (const resolution of resolveAnnotation(annotationEdit.value.annotation, bundle.value.document.source, bundle.value.bundle_revision, regions.value)) draw(resolution, annotationEdit.value.annotation.color, annotationEdit.value.annotation.id);
   }
   rectangles.value = next;
 }
@@ -181,93 +191,306 @@ function openAnnotations(): void {
 
 function captureSelection(): void {
   const selection = window.getSelection();
-  if (!article.value || !selection?.rangeCount || selection.isCollapsed || saving.value) return;
-  if (draft.value?.revision && !draft.value.rebinding) return;
+  if (!article.value || !selection?.rangeCount || selection.isCollapsed) return;
   try {
     const targets = targetsFromRange(article.value, selection.getRangeAt(0));
-    if (targets.length) setTargets(targets);
+    if (!targets.length) return;
+    if (annotationEdit.value?.rebinding) { setTargets(targets); return; }
+    selectionTargets.value = targets;
+    openAnnotations();
   } catch (reason) { message.value = errorText(reason); }
 }
 
 function setTargets(targets: AnnotationTarget[]): void {
-  if (!bundle.value || !targets.length) return;
+  if (!bundle.value || !targets.length || !annotationEdit.value?.rebinding) return;
+  annotationEdit.value.annotation = { ...annotationEdit.value.annotation, targets, paper_id: bundle.value.paper_id, source: sourceIdentity(), bundle_revision: bundle.value.bundle_revision };
+  annotationEdit.value.rebinding = false;
+  message.value = "已选定新位置，正在自动保存。";
+  panelError.value = "";
+  scheduleSave();
+}
+
+async function createAnnotation(targets = selectionTargets.value): Promise<void> {
+  const selectionRevision = bundle.value?.bundle_revision;
+  if (deletingId.value || !bundle.value || !targets.length || !await flushPendingEdits()) return;
+  if (bundle.value.bundle_revision !== selectionRevision) { selectionTargets.value = []; message.value = "论文正文已更新，请重新选择批注文字。"; return; }
   const now = new Date().toISOString();
-  if (draft.value?.rebinding) {
-    draft.value = { ...draft.value, rebinding: false, annotation: { ...draft.value.annotation, targets, paper_id: bundle.value.paper_id, source: sourceIdentity(), bundle_revision: bundle.value.bundle_revision } };
-    message.value = "已选定新位置，保存后更新批注。";
-  } else {
-    const previous = draft.value?.revision ? null : draft.value;
-    draft.value = {
-      annotation: {
-        schema_version: 1, id: previous?.annotation.id || uuid(), paper_id: bundle.value.paper_id,
-        bundle_revision: bundle.value.bundle_revision, source: sourceIdentity(),
-        targets, body: previous?.annotation.body || "", color: previous?.annotation.color || "yellow", created_at: previous?.annotation.created_at || now, updated_at: now,
-      },
-    };
-    message.value = targets.length > 1 ? `已选择 ${targets.length} 个段落，保存为一条批注。` : "已选择文字，可以添加评论或直接保存高亮。";
-  }
+  annotationEdit.value = { base: null, annotation: {
+    schema_version: 1, id: uuid(), paper_id: bundle.value.paper_id, bundle_revision: bundle.value.bundle_revision,
+    source: sourceIdentity(), targets: JSON.parse(JSON.stringify(targets)) as AnnotationTarget[], body: "", color: "yellow", created_at: now, updated_at: now,
+  } };
+  selectionTargets.value = [];
+  editConflict.value = null;
   panelError.value = "";
   openAnnotations();
-  scheduleHighlights();
+  window.getSelection()?.removeAllRanges();
+  await flushPendingEdits();
 }
 
-function annotateBlock(blockId: string, field: TargetField, language: Language): void {
-  if (saving.value || (draft.value?.revision && !draft.value.rebinding)) return;
+async function annotateBlock(blockId: string, field: TargetField, language: Language): Promise<void> {
   const region = regions.value.find((candidate) => candidate.blockId === blockId && candidate.field === field && candidate.language === language);
-  if (!region?.text) { message.value = "这个块没有可保存的内容。"; return; }
-  setTargets([makeTarget(region, 0, [...region.text].length, "block")]);
+  if (!region?.text) { message.value = "这个块没有可批注的内容。"; return; }
+  const targets = [makeTarget(region, 0, [...region.text].length, "block")];
+  if (annotationEdit.value?.rebinding) setTargets(targets);
+  else await createAnnotation(targets);
 }
 
-function editAnnotation(record: AnnotationRecord): void {
-  draft.value = { annotation: JSON.parse(JSON.stringify(record.annotation)) as Annotation, revision: record.revision };
+async function editAnnotation(record: AnnotationRecord): Promise<boolean> {
+  if (deletingId.value) return false;
+  if (annotationEdit.value?.annotation.id === record.annotation.id) return true;
+  if (!await flushPendingEdits()) return false;
+  annotationEdit.value = { annotation: cloneAnnotation(record.annotation), base: cloneAnnotation(record.annotation), revision: record.revision };
+  editConflict.value = null;
   panelError.value = "";
   selectedId.value = record.annotation.id;
   openAnnotations();
+  return true;
 }
 
-function rebindAnnotation(record: AnnotationRecord): void {
-  editAnnotation(record);
-  draft.value!.rebinding = true;
+async function rebindAnnotation(record: AnnotationRecord): Promise<void> {
+  if (!await editAnnotation(record)) return;
+  annotationEdit.value!.rebinding = true;
   view.value = "html";
-  message.value = "请在正文重新选择文字，或点击图表、公式的“整块批注”，再保存。";
+  message.value = "请在正文重新选择文字，或点击图表、公式的“整块批注”。";
 }
 
-async function saveAnnotation(): Promise<void> {
-  if (!draft.value || saving.value || draft.value.rebinding) return;
-  saving.value = true;
-  panelError.value = "";
-  const current = draft.value;
-  const annotation = { ...current.annotation, updated_at: new Date().toISOString() };
+function clearSaveTimers(): void { clearTimeout(saveTimer); clearTimeout(maximumSaveTimer); saveTimer = 0; maximumSaveTimer = 0; }
+function scheduleSave(): void {
+  if (!editChanged.value && !hasPendingEdits.value) { clearSaveTimers(); saveState.value = "已自动保存"; return; }
+  if (!editChanged.value || editConflict.value || pendingBundle.value || annotationEdit.value?.rebinding || unmounted) return;
+  saveState.value = "等待自动保存";
+  clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => void flushPendingEdits(), 500);
+  if (!maximumSaveTimer) maximumSaveTimer = window.setTimeout(() => void flushPendingEdits(), 2000);
+}
+function pauseEdit(record: AnnotationRecord | null, reason: string): void {
+  clearSaveTimers();
+  editConflict.value = { record, reason };
+  panelError.value = reason;
+  saveState.value = "自动保存已暂停";
+}
+
+async function recoverCreation(edit: AnnotationEdit, submitted: Annotation): Promise<AnnotationRecord | null> {
   try {
-    const result = await request<AnnotationRecord>(current.revision ? `/api/annotations/${annotation.id}` : "/api/annotations", {
-      method: current.revision ? "PUT" : "POST", body: JSON.stringify(annotation),
-      headers: current.revision ? { "If-Match": `"${current.revision}"` } : undefined,
-    });
-    records.value = [...records.value.filter((record) => record.annotation.id !== result.annotation.id), result];
-    selectedId.value = result.annotation.id;
-    draft.value = null;
-    window.getSelection()?.removeAllRanges();
-    message.value = "批注已保存。";
+    const existing = await request<AnnotationRecord>(`/api/annotations/${submitted.id}`);
+    if (annotationContent(existing.annotation) !== annotationContent(submitted)) {
+      pauseEdit(existing, "批注文件已有其他内容，请核对网页与磁盘版本。");
+      return null;
+    }
+    edit.creationUncertain = false;
+    return existing;
   } catch (reason) {
-    panelError.value = reason instanceof ApiError && reason.status === 412 ? "保存冲突：文件已被其他页面或程序修改。草稿已保留，请查看最新批注后重新编辑。" : `${errorText(reason)}；批注草稿已保留。`;
-    if (reason instanceof ApiError && reason.status === 412) await refreshAnnotations().catch(() => undefined);
-  } finally { saving.value = false; }
+    if (reason instanceof ApiError && reason.status === 404) { edit.creationUncertain = false; return null; }
+    throw reason;
+  }
 }
 
-function cancelDraft(): void { draft.value = null; message.value = ""; panelError.value = ""; window.getSelection()?.removeAllRanges(); }
+async function drainEdits(): Promise<boolean> {
+  while (annotationEdit.value && editChanged.value) {
+    const current = annotationEdit.value;
+    if (editConflict.value || pendingBundle.value || current.rebinding) return false;
+    const submitted = { ...cloneAnnotation(current.annotation), updated_at: new Date().toISOString() };
+    saving.value = true;
+    saveState.value = "正在自动保存…";
+    let result: AnnotationRecord | null = null;
+    try {
+      if (!current.revision && current.creationUncertain) result = await recoverCreation(current, current.creationSubmitted || submitted);
+      if (editConflict.value) return false;
+      if (!result) {
+        try {
+          if (!current.revision) { current.creationUncertain = true; current.creationSubmitted = submitted; }
+          result = await request<AnnotationRecord>(current.revision ? `/api/annotations/${submitted.id}` : "/api/annotations", {
+            method: current.revision ? "PUT" : "POST", body: JSON.stringify(submitted),
+            headers: current.revision ? { "If-Match": `"${current.revision}"` } : undefined,
+          });
+        } catch (reason) {
+          if (current.revision) throw reason;
+          result = await recoverCreation(current, current.creationSubmitted || submitted);
+          if (!result) throw reason;
+        }
+      }
+      if (annotationEdit.value !== current || unmounted) return false;
+      mutationEpoch++;
+      records.value = [...records.value.filter((record) => record.annotation.id !== result!.annotation.id), result];
+      current.revision = result.revision;
+      current.base = cloneAnnotation(result.annotation);
+      current.creationUncertain = false;
+      current.creationSubmitted = undefined;
+      if (annotationContent(current.annotation) === annotationContent(submitted)) current.annotation = cloneAnnotation(result.annotation);
+      selectedId.value = result.annotation.id;
+      panelError.value = "";
+      saveState.value = "已自动保存";
+    } catch (reason) {
+      if (editConflict.value) return false;
+      if (reason instanceof ApiError && reason.status === 409) {
+        try {
+          const latestBundle = await request<PaperBundle>(`/api/papers/${encodeURIComponent(current.annotation.paper_id)}`);
+          await applyBundle(latestBundle);
+        } catch { /* 保留正在核对的正文和批注。 */ }
+        current.rebinding = true;
+        clearSaveTimers();
+        panelError.value = "论文来源或批注位置已变化，请重新选择批注位置。";
+        saveState.value = "自动保存已暂停";
+      } else if (reason instanceof ApiError && [404, 412].includes(reason.status)) {
+        let latest: AnnotationRecord | null = null;
+        try { latest = await request<AnnotationRecord>(`/api/annotations/${submitted.id}`); } catch { /* 保留当前编辑供核对。 */ }
+        pauseEdit(latest, reason.status === 404 ? "批注文件已被删除，当前编辑尚未写入。" : `自动保存暂停：${errorText(reason)}`);
+      } else {
+        panelError.value = `自动保存失败：${errorText(reason)}；当前编辑仍保留在页面中。`;
+        saveState.value = "自动保存失败";
+        saveTimer = window.setTimeout(() => void flushPendingEdits(), 2000);
+      }
+      return false;
+    } finally { saving.value = false; }
+  }
+  return !annotationEdit.value?.rebinding && !editConflict.value && !pendingBundle.value;
+}
+
+async function flushPendingEdits(): Promise<boolean> {
+  clearSaveTimers();
+  if (activeSave) { const ok = await activeSave; if (!ok) return false; }
+  if (!editChanged.value) {
+    const complete = !annotationEdit.value?.rebinding && !editConflict.value && !pendingBundle.value;
+    if (complete) saveState.value = "已自动保存";
+    return complete;
+  }
+  const operation = drainEdits();
+  activeSave = operation;
+  try { return await operation; } finally { if (activeSave === operation) activeSave = null; }
+}
+
+async function finishEdit(): Promise<void> {
+  if (!await flushPendingEdits()) return;
+  annotationEdit.value = null;
+  message.value = "";
+  window.getSelection()?.removeAllRanges();
+}
+async function closeAnnotations(): Promise<void> { if (await flushPendingEdits()) annotationsOpen.value = false; }
+function cancelRebinding(): void { if (annotationEdit.value) annotationEdit.value.rebinding = false; message.value = ""; scheduleSave(); }
+async function confirmMergedEdit(): Promise<void> {
+  const current = annotationEdit.value;
+  const remote = editConflict.value?.record;
+  if (!current || !remote) return;
+  const changedAnchors = !current.base || anchorContent(current.annotation) !== anchorContent(current.base);
+  const local = cloneAnnotation(current.annotation);
+  current.annotation = { ...cloneAnnotation(remote.annotation), body: local.body, color: local.color,
+    ...(changedAnchors ? { targets: local.targets, source: local.source, paper_id: local.paper_id, bundle_revision: local.bundle_revision } : {}),
+  };
+  current.revision = remote.revision;
+  current.base = cloneAnnotation(remote.annotation);
+  editConflict.value = null;
+  panelError.value = "";
+  await flushPendingEdits();
+}
+function useDiskVersion(): void {
+  const remote = editConflict.value?.record;
+  annotationEdit.value = remote ? { annotation: cloneAnnotation(remote.annotation), base: cloneAnnotation(remote.annotation), revision: remote.revision } : null;
+  editConflict.value = null;
+  panelError.value = "";
+  saveState.value = "已自动保存";
+}
 
 async function deleteAnnotation(record: AnnotationRecord): Promise<void> {
+  if (deletingId.value || !await flushPendingEdits() || deletingId.value) return;
+  const latest = records.value.find((item) => item.annotation.id === record.annotation.id) || record;
+  deletingId.value = record.annotation.id;
   saving.value = true;
-  panelError.value = "";
-  try {
-    await request<void>(`/api/annotations/${record.annotation.id}`, { method: "DELETE", headers: { "If-Match": `"${record.revision}"` } });
-    records.value = records.value.filter((item) => item.annotation.id !== record.annotation.id);
-    if (draft.value?.annotation.id === record.annotation.id) draft.value = null;
-    deleteId.value = "";
-    message.value = "批注已删除。";
-  } catch (reason) { panelError.value = errorText(reason); if (reason instanceof ApiError && reason.status === 412) await refreshAnnotations().catch(() => undefined); }
-  finally { saving.value = false; }
+  const operation = (async (): Promise<boolean> => {
+    try {
+      await request<void>(`/api/annotations/${record.annotation.id}`, { method: "DELETE", headers: { "If-Match": `"${latest.revision}"` } });
+      mutationEpoch++;
+      records.value = records.value.filter((item) => item.annotation.id !== record.annotation.id);
+      if (annotationEdit.value?.annotation.id === record.annotation.id) annotationEdit.value = null;
+      deleteId.value = "";
+      panelError.value = "";
+      return true;
+    } catch (reason) { panelError.value = errorText(reason); return false; }
+    finally { saving.value = false; deletingId.value = ""; }
+  })();
+  activeSave = operation;
+  try { await operation; } finally { if (activeSave === operation) activeSave = null; }
 }
+
+async function refreshPdfStatus(expected: PaperBundle, signal?: AbortSignal): Promise<void> {
+  const currentGeneration = generation;
+  let next: PdfStatus;
+  try { next = await request<PdfStatus>(`/api/papers/${encodeURIComponent(expected.paper_id)}/pdf-status`, { signal }); }
+  catch (reason) { if (signal?.aborted) return; next = { available: false, reason: errorText(reason) }; }
+  if (signal?.aborted || unmounted || currentGeneration !== generation || bundle.value?.paper_id !== expected.paper_id || bundle.value.bundle_revision !== expected.bundle_revision) return;
+  if (next.available && next.sha256 !== expected.document.source.sha256) return;
+  if (JSON.stringify(next) !== JSON.stringify(pdfStatus.value)) pdfStatus.value = next;
+}
+async function applyBundle(next: PaperBundle, signal?: AbortSignal): Promise<void> {
+  const position = currentPosition();
+  const scrollTop = scroller.value?.scrollTop || 0;
+  bundle.value = next;
+  selectionTargets.value = [];
+  await nextTick();
+  syncRegions();
+  const element = article.value?.querySelector<HTMLElement>(`[data-paper-block="${CSS.escape(position.block)}"]`);
+  if (element && scroller.value) scroller.value.scrollTop += element.getBoundingClientRect().top - scroller.value.getBoundingClientRect().top - 24 + position.offset;
+  else if (scroller.value) scroller.value.scrollTop = scrollTop;
+  await refreshPdfStatus(next, signal);
+}
+async function acceptBundleUpdate(): Promise<void> {
+  if (!pendingBundle.value) return;
+  const next = pendingBundle.value;
+  pendingBundle.value = null;
+  await applyBundle(next);
+  const edit = annotationEdit.value;
+  if (edit && (!edit.revision || !edit.base || anchorContent(edit.annotation) !== anchorContent(edit.base))) {
+    edit.rebinding = true;
+    panelError.value = "论文已更新，请重新选择批注位置；评论与颜色修改会继续保留。";
+    saveState.value = "自动保存已暂停";
+    return;
+  }
+  panelError.value = "";
+  scheduleSave();
+}
+async function synchronize(): Promise<void> {
+  if (syncRunning || unmounted || loading.value || document.hidden || saving.value) return;
+  syncRunning = true;
+  const currentGeneration = generation;
+  const epoch = mutationEpoch;
+  const edit = annotationEdit.value;
+  const revision = edit?.revision;
+  const paperId = bundle.value?.paper_id || props.paperId;
+  const controller = new AbortController();
+  syncController = controller;
+  try {
+    const results = await Promise.allSettled([
+      request<PaperBundle>(`/api/papers/${encodeURIComponent(paperId)}`, { signal: controller.signal }),
+      request<AnnotationRecord[]>(`/api/annotations?paper_id=${encodeURIComponent(paperId)}`, { signal: controller.signal }),
+    ]);
+    if (controller.signal.aborted || unmounted || currentGeneration !== generation || epoch !== mutationEpoch || saving.value) return;
+    const [paperResult, annotationResult] = results;
+    syncError.value = [paperResult.status === "rejected" ? `论文同步失败：${errorText(paperResult.reason)}` : "", annotationResult.status === "rejected" ? `批注同步失败：${errorText(annotationResult.reason)}` : ""].filter(Boolean).join("；");
+    if (annotationResult.status === "fulfilled") {
+      const next = annotationResult.value;
+      if (edit && annotationEdit.value === edit && edit.revision === revision && revision) {
+        const remote = next.find((item) => item.annotation.id === edit.annotation.id);
+        if (!remote || remote.revision !== revision) {
+          if (editChanged.value || edit.rebinding || editConflict.value) pauseEdit(remote || null, remote ? "批注文件已变化，请核对网页与磁盘版本。" : "批注文件已被删除，当前编辑尚未写入。");
+          else if (remote) annotationEdit.value = { annotation: cloneAnnotation(remote.annotation), base: cloneAnnotation(remote.annotation), revision: remote.revision };
+          else annotationEdit.value = null;
+        }
+      }
+      records.value = next;
+    }
+    if (paperResult.status === "fulfilled") {
+      if (paperResult.value.bundle_revision !== bundle.value?.bundle_revision) {
+        if (hasPendingEdits.value || editConflict.value) {
+          pendingBundle.value = paperResult.value;
+          clearSaveTimers();
+          saveState.value = "自动保存已暂停";
+        } else await applyBundle(paperResult.value, controller.signal);
+      } else if (view.value === "pdf") await refreshPdfStatus(paperResult.value, controller.signal);
+    }
+  } finally { syncRunning = false; if (syncController === controller) syncController = undefined; }
+}
+function onFocus(): void { void synchronize(); }
+function onVisibilityChange(): void { if (document.hidden) syncController?.abort(); else void synchronize(); }
+defineExpose({ flushPendingEdits, hasPendingEdits, synchronize });
 
 async function goToBlock(id: string, smooth = true): Promise<void> {
   view.value = "html";
@@ -299,9 +522,11 @@ async function showAnnotation(id: string): Promise<void> {
 
 function showBlockAnnotations(id: string): void { blockFilter.value = id; languageFilter.value = "all"; colorFilter.value = "all"; openAnnotations(); }
 
-function insertNote(record: ResolvedRecord): void {
-  if (!bundle.value || isOrphaned(record)) return;
-  emit("insertNote", annotationMarkdown({ ...record.annotation, targets: record.resolutions.map((item) => item.target) }, bundle.value), bundle.value.paper_id);
+async function insertNote(record: ResolvedRecord): Promise<void> {
+  if (!await flushPendingEdits() || !bundle.value) return;
+  const latest = resolved.value.find((item) => item.annotation.id === record.annotation.id);
+  if (!latest || isOrphaned(latest)) return;
+  emit("insertNote", annotationMarkdown({ ...latest.annotation, targets: latest.resolutions.map((item) => item.target) }, bundle.value), bundle.value.paper_id);
 }
 
 function onArticleClick(event: MouseEvent): void {
@@ -338,21 +563,22 @@ function onScroll(): void {
   }, 180);
 }
 
-function saveDraft(): void {
-  if (loading.value) return;
-  try { if (draft.value) localStorage.setItem(draftKey.value, JSON.stringify(draft.value)); else localStorage.removeItem(draftKey.value); } catch { panelError.value = "浏览器无法保存草稿，请保持页面打开并完成保存。"; }
-}
-
-function toggleOutline(): void { outlineOpen.value = !outlineOpen.value; if (outlineOpen.value && (readerRoot.value?.clientWidth ?? 1200) < 1050) annotationsOpen.value = false; }
+async function toggleOutline(): Promise<void> { if (!outlineOpen.value && (readerRoot.value?.clientWidth ?? 1200) < 1050 && !await flushPendingEdits()) return; outlineOpen.value = !outlineOpen.value; if (outlineOpen.value && (readerRoot.value?.clientWidth ?? 1200) < 1050) annotationsOpen.value = false; }
 function onHashChange(): void { if (bundle.value && location.hash) void goToAnchor(decodeURIComponent(location.hash.slice(1))); }
-watch(() => props.paperId, () => { savePosition(); saveDraft(); void load(); }, { immediate: true });
+watch(() => props.paperId, async () => { savePosition(); if (await flushPendingEdits()) await load(); }, { immediate: true });
 watch(() => props.annotationId, (id) => { if (id && bundle.value) void showAnnotation(id); });
 watch(() => props.initialLanguage, (language) => { if (language && ["en", "zh-CN", "bilingual"].includes(language)) mode.value = language as ReaderMode; });
 watch([mode, view, fontSize], async () => { await nextTick(); syncRegions(); if (canvas.value) observer?.observe(canvas.value); savePosition(); });
-watch([records, draft], () => { scheduleHighlights(); clearTimeout(saveTimer); saveTimer = window.setTimeout(saveDraft, 120); }, { deep: true });
+watch([records, annotationEdit], scheduleHighlights, { deep: true });
+watch(() => annotationEdit.value ? annotationContent(annotationEdit.value.annotation) : "", scheduleSave);
 watch([annotationsOpen, outlineOpen], async () => { await nextTick(); scheduleHighlights(); });
-onMounted(() => window.addEventListener("hashchange", onHashChange));
-onBeforeUnmount(() => { savePosition(); saveDraft(); unmounted = true; generation++; observer?.disconnect(); cancelAnimationFrame(redrawFrame); clearTimeout(saveTimer); clearTimeout(scrollTimer); window.removeEventListener("hashchange", onHashChange); });
+onMounted(() => {
+  window.addEventListener("hashchange", onHashChange);
+  window.addEventListener("focus", onFocus);
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  syncTimer = window.setInterval(() => void synchronize(), 1500);
+});
+onBeforeUnmount(() => { savePosition(); unmounted = true; generation++; syncController?.abort(); observer?.disconnect(); cancelAnimationFrame(redrawFrame); clearSaveTimers(); clearInterval(syncTimer); clearTimeout(scrollTimer); window.removeEventListener("hashchange", onHashChange); window.removeEventListener("focus", onFocus); document.removeEventListener("visibilitychange", onVisibilityChange); });
 </script>
 
 <template>
@@ -363,7 +589,7 @@ onBeforeUnmount(() => { savePosition(); saveDraft(); unmounted = true; generatio
       <header class="reader-toolbar">
         <div class="toolbar-left"><button type="button" class="quiet-button" :aria-pressed="outlineOpen" @click="toggleOutline">☷ 目录</button><span class="reading-progress">{{ view === 'html' ? `原文第 ${currentPage} 页 · ${progress}%` : '原 PDF' }}</span></div>
         <div class="reader-modes" aria-label="阅读语言"><button v-for="item in [{ value: 'zh-CN', label: '中文' }, { value: 'en', label: '英文' }, { value: 'bilingual', label: '双语' }]" :key="item.value" type="button" :aria-pressed="view === 'html' && mode === item.value" @click="mode = item.value as ReaderMode; view = 'html'">{{ item.label }}</button><button type="button" :aria-pressed="view === 'pdf'" @click="view = 'pdf'">原 PDF</button></div>
-        <div class="toolbar-right"><button type="button" class="quiet-button size-button" aria-label="减小字号" :disabled="fontSize <= 12 || view !== 'html'" @click="fontSize--">A−</button><button type="button" class="quiet-button size-button" aria-label="增大字号" :disabled="fontSize >= 28 || view !== 'html'" @click="fontSize++">A+</button><button type="button" class="quiet-button" :aria-pressed="annotationsOpen" @click="annotationsOpen ? annotationsOpen = false : openAnnotations()">批注 <span class="count-pill">{{ records.length }}</span></button></div>
+        <div class="toolbar-right"><button type="button" class="quiet-button size-button" aria-label="减小字号" :disabled="fontSize <= 12 || view !== 'html'" @click="fontSize--">A−</button><button type="button" class="quiet-button size-button" aria-label="增大字号" :disabled="fontSize >= 28 || view !== 'html'" @click="fontSize++">A+</button><button type="button" class="quiet-button" :aria-pressed="annotationsOpen" @click="annotationsOpen ? closeAnnotations() : openAnnotations()">批注 <span class="count-pill">{{ records.length }}</span></button></div>
       </header>
       <div class="paper-layout">
         <aside v-if="outlineOpen && view === 'html'" class="paper-outline" aria-label="论文目录"><div class="aside-title">本篇目录</div><button type="button" @click="goToBlock('meta.title')">论文信息</button><button v-if="bundle.document.metadata.abstract" type="button" @click="goToBlock('meta.abstract')">摘要</button><button v-for="block in toc" :key="block.id" type="button" :class="{ 'outline-child': block.level > 2 }" @click="goToBlock(block.id)">{{ mode === 'en' ? block.source : translations[block.segment_id] || block.source }}</button></aside>
@@ -384,14 +610,17 @@ onBeforeUnmount(() => { savePosition(); saveDraft(); unmounted = true; generatio
           </div>
         </div>
         <aside v-if="annotationsOpen" class="annotation-sidebar" aria-label="论文批注">
-          <header class="annotation-header"><h2>批注 <span>{{ records.length }}</span></h2><button type="button" class="quiet-button" aria-label="收起批注" @click="annotationsOpen = false">×</button></header>
+          <header class="annotation-header"><h2>批注 <span>{{ records.length }}</span></h2><button type="button" class="quiet-button" aria-label="收起批注" @click="closeAnnotations">×</button></header>
           <div class="annotation-filters"><select v-model="languageFilter" aria-label="按批注语言筛选"><option value="all">全部语言</option><option value="zh-CN">中文</option><option value="en">英文</option></select><select v-model="colorFilter" aria-label="按批注颜色筛选"><option value="all">全部颜色</option><option v-for="color in colors" :key="color.value" :value="color.value">{{ color.name }}</option></select></div>
           <button v-if="blockFilter" type="button" class="filter-chip" @click="blockFilter = ''">当前段落 ×</button>
           <p v-if="orphanCount" class="orphan-summary">{{ orphanCount }} 条批注需要重新定位</p>
           <p v-if="message" class="panel-message" role="status">{{ message }}</p>
-          <div v-if="panelError" class="panel-error" role="alert">{{ panelError }}<button type="button" @click="refreshAnnotations().then(() => panelError = '').catch(reason => panelError = errorText(reason))">重新读取批注</button></div>
-          <form v-if="draft" class="annotation-draft" @submit.prevent="saveAnnotation"><div class="draft-title">{{ draft.revision ? (draft.rebinding ? '重新定位批注' : '编辑批注') : '新批注' }}<span>{{ draft.annotation.targets[0]?.language === 'zh-CN' ? '中文' : '英文' }}</span></div><blockquote>{{ draft.annotation.targets.map(target => target.exact).join(' … ') }}</blockquote><label class="comment-label" for="annotation-comment">评论</label><textarea id="annotation-comment" v-model="draft.annotation.body" placeholder="记录你的想法，也可以只保存高亮…" rows="4" :disabled="saving" /><fieldset class="color-picker"><legend>高亮颜色</legend><label v-for="color in colors" :key="color.value" :class="[`color-${color.value}`, { chosen: draft.annotation.color === color.value }]" :title="color.name"><input v-model="draft.annotation.color" type="radio" name="annotation-color" :value="color.value" :aria-label="color.name"><span /></label></fieldset><div class="draft-actions"><button type="button" class="quiet-button" :disabled="saving" @click="cancelDraft">取消</button><button type="submit" class="primary-button" :disabled="saving || draft.rebinding">{{ saving ? '正在保存…' : '保存批注' }}</button></div><p class="draft-hint">草稿保存在当前浏览器</p></form>
-          <div class="annotation-list"><div v-if="!records.length && !draft" class="annotation-empty"><span>✎</span><h3>留下阅读的痕迹</h3><p>选择正文中的文字，保存高亮或写下评论。</p><p>图表与公式可以添加整块批注。</p></div><p v-else-if="!visibleRecords.length" class="empty-filter">没有符合筛选条件的批注</p><article v-for="record in visibleRecords" :key="record.annotation.id" :data-annotation-id="record.annotation.id" class="annotation-card" :class="[`card-${record.annotation.color}`, { selected: selectedId === record.annotation.id, orphaned: isOrphaned(record) }]"><div class="annotation-card-meta"><span>{{ record.annotation.targets[0]?.language === 'zh-CN' ? '中文' : '英文' }} · {{ new Date(record.annotation.created_at).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }) }}</span><span v-if="isOrphaned(record)" class="orphan-label">需要重新定位</span><span v-else-if="record.resolutions.some(item => item.status === 'relocated')" class="relocated-label">已匹配新版本</span></div><button type="button" class="quote-button" @click="showAnnotation(record.annotation.id)"><blockquote>{{ record.annotation.targets.map(target => target.exact).join(' … ') }}</blockquote></button><p v-if="record.annotation.body" class="annotation-body">{{ record.annotation.body }}</p><p v-if="isOrphaned(record)" class="orphan-reason">{{ record.resolutions.find(item => item.status === 'orphaned')?.reason }}</p><div class="annotation-actions"><button type="button" :disabled="isOrphaned(record)" :title="isOrphaned(record) ? '重新定位后可加入笔记' : '将摘录、评论和来源加入笔记'" @click="insertNote(record)">加入笔记 ↗</button><button type="button" @click="editAnnotation(record)">编辑</button><button v-if="isOrphaned(record)" type="button" @click="rebindAnnotation(record)">重新绑定</button><button type="button" @click="deleteId = record.annotation.id">删除</button></div><div v-if="deleteId === record.annotation.id" class="delete-confirm"><span>删除这条批注？</span><button type="button" :disabled="saving" @click="deleteAnnotation(record)">确认删除</button><button type="button" @click="deleteId = ''">取消</button></div></article></div>
+          <div v-if="panelError" class="panel-error" role="alert">{{ panelError }}</div>
+          <div v-if="syncError" class="panel-error" role="alert">{{ syncError }}</div>
+          <div v-if="selectionTargets.length" class="selection-actions"><button type="button" class="primary-button" :disabled="!!deletingId" @click="createAnnotation()">添加批注</button></div>
+          <div v-if="pendingBundle" class="panel-error" role="alert">论文文件已更新，自动保存已暂停。请核对更新后的正文与批注位置。<button type="button" @click="acceptBundleUpdate">查看更新后的正文</button></div>
+          <section v-if="annotationEdit" class="annotation-edit"><div class="edit-title">{{ annotationEdit.rebinding ? '重新定位批注' : '编辑批注' }}<span>{{ annotationEdit.annotation.targets[0]?.language === 'zh-CN' ? '中文' : '英文' }}</span></div><blockquote>{{ annotationEdit.annotation.targets.map(target => target.exact).join(' … ') }}</blockquote><label class="comment-label" for="annotation-comment">{{ editConflict ? '网页版本（可合并编辑）' : '评论' }}</label><textarea id="annotation-comment" v-model="annotationEdit.annotation.body" placeholder="记录你的想法…" rows="4" :disabled="!!deletingId" /><fieldset class="color-picker"><legend>高亮颜色</legend><label v-for="color in colors" :key="color.value" :class="[`color-${color.value}`, { chosen: annotationEdit.annotation.color === color.value }]" :title="color.name"><input v-model="annotationEdit.annotation.color" type="radio" :disabled="!!deletingId" name="annotation-color" :value="color.value" :aria-label="color.name"><span /></label></fieldset><div v-if="editConflict" class="annotation-conflict"><h3>磁盘版本</h3><pre>{{ editConflict.record ? JSON.stringify(editConflict.record.annotation, null, 2) : '批注文件已删除' }}</pre><button v-if="editConflict.record" type="button" @click="confirmMergedEdit">确认合并</button><button type="button" @click="useDiskVersion">采用磁盘版本</button></div><div class="edit-actions"><button v-if="annotationEdit.rebinding" type="button" class="quiet-button" @click="cancelRebinding">取消重新定位</button><button type="button" class="quiet-button" @click="finishEdit">完成</button></div><p class="annotation-save-state" role="status">{{ saveState }}</p></section>
+          <div class="annotation-list"><div v-if="!records.length && !annotationEdit" class="annotation-empty"><span>✎</span><h3>留下阅读的痕迹</h3><p>选择正文中的文字并添加批注。</p><p>图表与公式可以添加整块批注。</p></div><p v-else-if="!visibleRecords.length" class="empty-filter">没有符合筛选条件的批注</p><article v-for="record in visibleRecords" :key="record.annotation.id" :data-annotation-id="record.annotation.id" class="annotation-card" :class="[`card-${record.annotation.color}`, { selected: selectedId === record.annotation.id, orphaned: isOrphaned(record) }]"><div class="annotation-card-meta"><span>{{ record.annotation.targets[0]?.language === 'zh-CN' ? '中文' : '英文' }} · {{ new Date(record.annotation.created_at).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }) }}</span><span v-if="isOrphaned(record)" class="orphan-label">需要重新定位</span><span v-else-if="record.resolutions.some(item => item.status === 'relocated')" class="relocated-label">已匹配新版本</span></div><button type="button" class="quote-button" @click="showAnnotation(record.annotation.id)"><blockquote>{{ record.annotation.targets.map(target => target.exact).join(' … ') }}</blockquote></button><p v-if="record.annotation.body" class="annotation-body">{{ record.annotation.body }}</p><p v-if="isOrphaned(record)" class="orphan-reason">{{ record.resolutions.find(item => item.status === 'orphaned')?.reason }}</p><div class="annotation-actions"><button type="button" :disabled="isOrphaned(record)" :title="isOrphaned(record) ? '重新定位后可加入笔记' : '将摘录、评论和来源加入笔记'" @click="insertNote(record)">加入笔记 ↗</button><button type="button" :disabled="!!deletingId" @click="editAnnotation(record)">编辑</button><button v-if="isOrphaned(record)" type="button" :disabled="!!deletingId" @click="rebindAnnotation(record)">重新绑定</button><button type="button" @click="deleteId = record.annotation.id">删除</button></div><div v-if="deleteId === record.annotation.id" class="delete-confirm"><span>删除这条批注？</span><button type="button" :disabled="saving" @click="deleteAnnotation(record)">确认删除</button><button type="button" @click="deleteId = ''">取消</button></div></article></div>
         </aside>
       </div>
       <div v-if="imageDialog" class="paper-image-dialog" role="dialog" aria-modal="true" aria-label="查看论文图片" @click.self="imageDialog = null" @keydown.esc="imageDialog = null"><button type="button" autofocus aria-label="关闭图片" @click="imageDialog = null">×</button><img :src="imageDialog.src" :alt="imageDialog.alt"></div>
@@ -498,18 +727,19 @@ onBeforeUnmount(() => { savePosition(); saveDraft(); unmounted = true; generatio
 .panel-message { color: var(--success); font-size: 11px; line-height: 1.8; background: var(--soft); padding: 9px 10px; border-radius: 4px; margin: 0 0 12px; }
 .panel-error { font-size: 11px; color: var(--danger); background: var(--danger-bg); line-height: 1.8; padding: 10px; margin-bottom: 14px; border-radius: 4px; }
 .panel-error button { display: block; border: none; color: var(--danger); text-decoration: underline; padding: 0; margin-top: 5px; background: transparent; }
-.annotation-draft { border: 1px solid var(--line); border-radius: 6px; padding: 13px; margin-bottom: 20px; background: var(--surface); }
-.draft-title { display: flex; justify-content: space-between; color: var(--ink); font-size: 12px; }.draft-title span { font-size: 10px; color: var(--muted); }
-.annotation-draft blockquote { border-left: 2px solid var(--warning); color: var(--warning); padding-left: 9px; margin: 12px 0; max-height: 105px; overflow: auto; line-height: 1.8; font-size: 11px; overflow-wrap: anywhere; }
+.annotation-edit { border: 1px solid var(--line); border-radius: 6px; padding: 13px; margin-bottom: 20px; background: var(--surface); }
+.edit-title { display: flex; justify-content: space-between; color: var(--ink); font-size: 12px; }.edit-title span { font-size: 10px; color: var(--muted); }
+.annotation-edit blockquote { border-left: 2px solid var(--warning); color: var(--warning); padding-left: 9px; margin: 12px 0; max-height: 105px; overflow: auto; line-height: 1.8; font-size: 11px; overflow-wrap: anywhere; }
 .comment-label { display: block; color: var(--muted); font-size: 10px; margin-bottom: 6px; }
-.annotation-draft textarea { display: block; width: 100%; box-sizing: border-box; resize: vertical; min-height: 90px; background: var(--surface-alt); border: 1px solid var(--line); border-radius: 4px; padding: 9px; color: var(--ink); line-height: 1.8; font-size: 12px; }
-.annotation-draft textarea::placeholder { color: var(--faint); }
+.annotation-edit textarea { display: block; width: 100%; box-sizing: border-box; resize: vertical; min-height: 90px; background: var(--surface-alt); border: 1px solid var(--line); border-radius: 4px; padding: 9px; color: var(--ink); line-height: 1.8; font-size: 12px; }
+.annotation-edit textarea::placeholder { color: var(--faint); }
 .color-picker { display: flex; gap: 8px; margin: 12px 0; padding: 0; border: 0; }.color-picker legend { font-size: 10px; color: var(--muted); margin-bottom: 8px; }.color-picker label { display: grid; place-items: center; position: relative; width: 23px; height: 23px; border: 1px solid transparent; border-radius: 50%; cursor: pointer; }.color-picker label.chosen { border-color: var(--accent); }.color-picker input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; }.color-picker span { width: 15px; height: 15px; border-radius: 50%; }.color-yellow span { background: #e9d47d; }.color-green span { background: #a8c69b; }.color-blue span { background: #9dbdd4; }.color-pink span { background: #dca6b0; }
-.draft-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 13px; }.primary-button { background: var(--accent); color: var(--on-accent); border: none; border-radius: 4px; padding: 7px 12px; font-size: 11px; }.draft-hint { margin: 10px 0 0; text-align: right; color: var(--faint); font-size: 9px; }
+.edit-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 13px; }.primary-button { background: var(--accent); color: var(--on-accent); border: none; border-radius: 4px; padding: 7px 12px; font-size: 11px; }.annotation-save-state { margin: 10px 0 0; text-align: right; color: var(--faint); font-size: 9px; }
 .annotation-card { position: relative; padding: 13px 0 17px; margin-bottom: 13px; border-bottom: 1px solid var(--line); }.annotation-card.selected { border-radius: 5px; outline: 1px solid var(--focus); outline-offset: 7px; }.annotation-card-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; color: var(--faint); font-size: 10px; margin-bottom: 11px; }.quote-button { text-align: left; display: block; width: 100%; border: none; padding: 0; background: transparent; }.annotation-card blockquote { margin: 0; padding: 1px 0 1px 10px; border-left: 2px solid #d6c371; color: var(--annotation-yellow-ink); font-family: Georgia, "Noto Serif SC", serif; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 170px; overflow-y: auto; }.card-green blockquote { border-color: #a7be91; color: var(--annotation-green-ink); }.card-blue blockquote { border-color: #9ab8ce; color: var(--annotation-blue-ink); }.card-pink blockquote { border-color: #d3a1ac; color: var(--annotation-pink-ink); }
 .annotation-body { color: var(--ink); font-size: 12px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; margin: 11px 0; }.annotation-actions { display: flex; flex-wrap: wrap; gap: 11px; padding-top: 9px; }.annotation-actions button { padding: 0; background: transparent; border: none; color: var(--muted); font-size: 10px; }.annotation-actions button:first-child { color: var(--accent); }.annotation-actions button:hover { text-decoration: underline; }
 .orphan-summary, .orphan-label, .orphan-reason { color: var(--warning); font-size: 10px; line-height: 1.8; }.orphan-summary { margin: 0 0 12px; }.orphan-reason { margin: 9px 0 0; }.relocated-label { color: var(--success); }.delete-confirm { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 10px; color: var(--danger); padding: 12px 0 0; }.delete-confirm button { border: 0; padding: 3px 5px; background: var(--danger-bg); color: var(--danger); }
 .reader-state { display: flex; flex: 1; flex-direction: column; justify-content: center; align-items: center; padding: 2rem; text-align: center; line-height: 1.9; color: var(--muted); }.reader-state h2 { color: var(--ink); font-size: 18px; }.reader-state button { border: 1px solid var(--line); border-radius: 5px; background: var(--surface); padding: 9px 15px; color: var(--accent); }.loading-mark { display: grid; place-items: center; width: 50px; height: 60px; border: 1px solid var(--line); border-radius: 3px 7px 7px 3px; font-family: SimSun, serif; color: var(--muted); }.pdf-pane { height: 100%; display: flex; flex-direction: column; min-height: 0; }
 .paper-image-dialog { position: fixed; inset: 0; z-index: 100; background: var(--overlay); display: flex; align-items: center; justify-content: center; padding: 45px; }.paper-image-dialog img { max-width: 100%; max-height: 100%; object-fit: contain; }.paper-image-dialog button { position: absolute; right: 22px; top: 15px; border: none; background: var(--surface); color: var(--ink); border-radius: 5px; font-size: 30px; }
 @media (max-width: 1150px) { .reader-toolbar { padding: .65rem .8rem; }.reading-progress { display: none; }.annotation-sidebar { width: 250px; flex-basis: 250px; padding-left: 14px; padding-right: 14px; }.paper-article { padding-left: 28px; padding-right: 28px; }.size-button { display: none; } }
+.annotation-conflict pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 10px; }.selection-actions { margin-bottom: 12px; }
 </style>

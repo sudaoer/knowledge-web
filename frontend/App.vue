@@ -5,7 +5,7 @@ import PaperReader from './PaperReader.vue';
 import CodeEditor from './editor/CodeEditor.vue';
 import DocumentTree from './editor/DocumentTree.vue';
 import Icon from './editor/Icon.vue';
-import { appendExcerpt, changedLines, initializeTemplate, readDraft, rebaseExcerpt, removeDraft, saveDraft } from './editor/drafts';
+import { appendExcerpt, changedLines, initializeTemplate, rebaseExcerpt } from './editor/documents';
 import { renderDocument } from './editor/markdown';
 import AppearanceDialog from './AppearanceDialog.vue';
 import { appearanceKey, applyAppearance, createAppearance } from './appearance';
@@ -42,7 +42,10 @@ const baseContent = ref('');
 const baseRevision = ref('');
 const editing = ref(false);
 const saving = ref(false);
-const draftNotice = ref('');
+const saveError = ref('');
+const syncError = ref('');
+const deleted = ref(false);
+const paperReader = ref<{ flushPendingEdits(): Promise<boolean>; hasPendingEdits: boolean }>();
 const conflict = ref<DocumentRecord | null>(null);
 const conflictOpen = ref(false);
 const backlinks = ref<DocumentItem[]>([]);
@@ -79,8 +82,18 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 let searchController: AbortController | undefined;
 let settingDocument = false;
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+let maxSaveTimer: ReturnType<typeof setTimeout> | undefined;
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+let syncTimer: ReturnType<typeof setInterval> | undefined;
+let savePromise: Promise<boolean> | undefined;
+let syncController: AbortController | undefined;
+let syncing = false;
+let navigationGeneration = 0;
+let unmounted = false;
 
 const dirty = computed(() => !!documentRecord.value && !documentRecord.value.readonly && source.value !== baseContent.value);
+const saveState = computed(() => documentRecord.value?.readonly ? '只读' : deleted.value ? '文件已删除' : conflict.value ? '存在冲突' : saveError.value ? '保存失败' : dirty.value || saving.value ? '正在保存…' : '已保存');
 const rendered = computed(() => renderDocument(source.value, documentRecord.value?.path ?? 'README.md'));
 const selectedPaper = computed(() => papers.value.find(paper => paper.paper_id === route.value.paperId));
 const currentTitle = computed(() => {
@@ -108,40 +121,46 @@ function metadataText(value: unknown): string { return Array.isArray(value) ? va
 function paperAuthors(paper: PaperSummary): string { return Array.isArray(paper.creators) ? paper.creators.join(' · ') : paper.creators; }
 function formatDate(value: string): string { return value ? value.slice(0, 4) : '日期未提供'; }
 
-function persistDraft(): void {
-  const record = documentRecord.value;
-  if (settingDocument || !record || record.readonly || !workspace.value) return;
-  if (!dirty.value) { removeDraft(workspace.value.workspace_id, record.path); return; }
-  const ok = saveDraft(workspace.value.workspace_id, record.path, {
-    revision: baseRevision.value, base: baseContent.value, content: source.value, updatedAt: new Date().toISOString(),
-  });
-  if (!ok) draftNotice.value = '浏览器无法保存草稿，请保存文件或复制内容后再关闭页面。';
+function clearSaveTimers(): void {
+  clearTimeout(saveTimer);
+  clearTimeout(maxSaveTimer);
+  clearTimeout(retryTimer);
+  saveTimer = maxSaveTimer = retryTimer = undefined;
 }
-watch(source, persistDraft, { flush: 'sync' });
+
+function scheduleSave(): void {
+  if (settingDocument || unmounted || conflict.value || deleted.value) return;
+  if (!dirty.value) {
+    if (!saving.value) { clearSaveTimers(); saveError.value = ''; }
+    return;
+  }
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { void saveDocument(); }, 500);
+  maxSaveTimer ??= setTimeout(() => { void saveDocument(); }, 2000);
+}
+watch(source, scheduleSave, { flush: 'sync' });
 
 function setDocument(record: DocumentRecord): void {
+  clearSaveTimers();
   settingDocument = true;
   documentRecord.value = record;
   baseContent.value = record.content;
   baseRevision.value = record.revision;
   source.value = record.content;
-  draftNotice.value = '';
+  saveError.value = '';
+  deleted.value = false;
   conflict.value = null;
   conflictOpen.value = false;
-  editing.value = false;
-  const draft = workspace.value && !record.readonly ? readDraft(workspace.value.workspace_id, record.path) : null;
-  if (draft && draft.content !== record.content) {
-    baseContent.value = draft.base;
-    baseRevision.value = draft.revision;
-    source.value = draft.content;
-    editing.value = true;
-    draftNotice.value = '已恢复此浏览器中尚未保存的草稿。';
-    if (draft.revision !== record.revision) {
-      conflict.value = record;
-      draftNotice.value = '已恢复草稿，文件也有外部更新。保存前请核对版本差异。';
-    }
-  } else if (workspace.value) removeDraft(workspace.value.workspace_id, record.path);
   settingDocument = false;
+}
+
+function clearLegacyDrafts(): void {
+  try {
+    const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index));
+    for (const key of keys) {
+      if (key?.startsWith('knowledge-web:draft:') || key?.startsWith('knowledge-annotation-draft:')) localStorage.removeItem(key);
+    }
+  } catch { /* 浏览器存储不可用不影响文件编辑。 */ }
 }
 
 async function refreshWorkspace(): Promise<void> {
@@ -149,6 +168,7 @@ async function refreshWorkspace(): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
+  if (!await flushPendingEdits()) return;
   booting.value = true;
   error.value = '';
   const results = await Promise.allSettled([refreshWorkspace(), request<PaperList>('/api/papers')]);
@@ -174,26 +194,38 @@ function routeUrl(target: Route): string {
   return `${location.pathname}${params.size ? `?${params.toString()}` : ''}${target.anchor ? (target.anchor.startsWith('#') ? target.anchor : `#${target.anchor}`) : ''}`;
 }
 
-async function navigate(target: Route, replace = false): Promise<void> {
-  persistDraft();
+async function flushPendingEdits(): Promise<boolean> {
+  if (!await saveDocument()) return false;
+  return await paperReader.value?.flushPendingEdits() ?? true;
+}
+
+async function navigate(target: Route, replace = false): Promise<boolean> {
+  const generation = ++navigationGeneration;
+  if (!await flushPendingEdits() || generation !== navigationGeneration) return false;
   const url = routeUrl(target);
   if (`${location.pathname}${location.search}${location.hash}` !== url) {
     if (replace) history.replaceState(null, '', url); else history.pushState(null, '', url);
   }
   route.value = target;
   await loadRoute(target);
+  if (generation !== navigationGeneration) return false;
   if (target.kind === 'paper' && target.anchor) window.dispatchEvent(new HashChangeEvent('hashchange'));
+  return true;
 }
 
 async function loadRoute(target: Route): Promise<void> {
   const generation = ++loadGeneration;
+  syncController?.abort();
   loading.value = true;
   error.value = '';
-  draftNotice.value = '';
   conflict.value = null;
   conflictOpen.value = false;
   resourceView.value = null;
   backlinks.value = [];
+  clearSaveTimers();
+  saveError.value = '';
+  deleted.value = false;
+  editing.value = false;
   if (target.kind === 'document') documentRecord.value = null;
   try {
     if (target.kind === 'document') {
@@ -223,7 +255,18 @@ async function loadRoute(target: Route): Promise<void> {
 
 function openDocument(path: string): void { void navigate({ kind: 'document', path }); }
 function openPaper(paperId: string, anchor?: string, annotationId?: string): void { void navigate({ kind: 'paper', paperId, language: 'zh-CN', anchor, annotationId }); }
-function onPopstate(): void { persistDraft(); route.value = readRoute(); void loadRoute(route.value); }
+async function onPopstate(): Promise<void> {
+  const generation = ++navigationGeneration;
+  const target = readRoute();
+  const saved = await flushPendingEdits();
+  if (generation !== navigationGeneration) return;
+  if (!saved) {
+    history.pushState(null, '', routeUrl(route.value));
+    return;
+  }
+  route.value = target;
+  await loadRoute(target);
+}
 
 async function scrollToAnchor(anchor: string): Promise<void> {
   await nextTick();
@@ -288,34 +331,60 @@ async function openResource(from: string, path: string): Promise<void> {
   resourceView.value = view;
 }
 
-async function saveDocument(): Promise<void> {
+function saveDocument(): Promise<boolean> {
+  clearSaveTimers();
+  if (savePromise) return savePromise;
+  if (conflict.value) {
+    conflictOpen.value = true;
+    return Promise.resolve(false);
+  }
+  if (!dirty.value) return Promise.resolve(true);
+  if (deleted.value) return Promise.resolve(false);
   const record = documentRecord.value;
-  if (!record || record.readonly || saving.value || !dirty.value) return;
-  if (conflict.value) { conflictOpen.value = true; return; }
-  const submitted = source.value;
-  const path = record.path;
+  if (!record || record.readonly) return Promise.resolve(true);
   saving.value = true;
-  try {
-    const result = await request<DocumentRecord>(`/api/documents?path=${encodeURIComponent(path)}`, {
-      method: 'PUT', headers: { 'If-Match': `"${baseRevision.value}"` }, body: JSON.stringify({ content: submitted }),
-    });
-    if (documentRecord.value?.path !== path) return;
-    documentRecord.value = result;
-    baseContent.value = result.content;
-    baseRevision.value = result.revision;
-    if (source.value === submitted) source.value = result.content;
-    draftNotice.value = '';
-    persistDraft();
-    toast(dirty.value ? '文件已保存，新增编辑已保留为草稿。' : '文件已保存。');
-    void refreshWorkspace().catch(() => undefined);
-  } catch (caught) {
-    if (caught instanceof ApiError && caught.status === 412) {
+  savePromise = (async () => {
+    while (dirty.value && !conflict.value && !deleted.value && !unmounted) {
+      const submitted = source.value;
+      const path = record.path;
       try {
-        const latest = await request<DocumentRecord>(`/api/documents?path=${encodeURIComponent(path)}`);
-        if (documentRecord.value?.path === path) { conflict.value = latest; conflictOpen.value = true; }
-      } catch (readError) { toast(describeError(readError)); }
-    } else toast(`保存失败，草稿已保留：${describeError(caught)}`);
-  } finally { saving.value = false; }
+        const result = await request<DocumentRecord>(`/api/documents?path=${encodeURIComponent(path)}`, {
+          method: 'PUT', headers: { 'If-Match': `"${baseRevision.value}"` }, body: JSON.stringify({ content: submitted }),
+        });
+        if (documentRecord.value?.path !== path || unmounted) return false;
+        settingDocument = true;
+        documentRecord.value = result;
+        baseContent.value = result.content;
+        baseRevision.value = result.revision;
+        if (source.value === submitted) source.value = result.content;
+        settingDocument = false;
+        saveError.value = '';
+      } catch (caught) {
+        saveError.value = `保存失败：${describeError(caught)}。当前编辑仍保留在页面中。`;
+        if (caught instanceof ApiError && caught.status === 412) {
+          try {
+            const latest = await request<DocumentRecord>(`/api/documents?path=${encodeURIComponent(path)}`);
+            if (documentRecord.value?.path === path && !unmounted) {
+              conflict.value = latest;
+              conflictOpen.value = true;
+              saveError.value = '';
+            }
+          } catch (readError) {
+            if (readError instanceof ApiError && readError.status === 404) deleted.value = true;
+          }
+        } else if (caught instanceof ApiError && caught.status === 404) deleted.value = true;
+        return false;
+      }
+    }
+    return !dirty.value;
+  })().finally(() => {
+    saving.value = false;
+    savePromise = undefined;
+    if (dirty.value && !conflict.value && !deleted.value && !unmounted) {
+      retryTimer = setTimeout(() => { void saveDocument(); }, 2000);
+    }
+  });
+  return savePromise;
 }
 
 function acceptMergedVersion(): void {
@@ -325,19 +394,85 @@ function acceptMergedVersion(): void {
   baseRevision.value = conflict.value.revision;
   conflict.value = null;
   conflictOpen.value = false;
-  draftNotice.value = '已采用当前文件版本作为基线。请核对合并内容，再保存文件。';
-  persistDraft();
+  saveError.value = '';
+  void saveDocument();
 }
 
-function discardDraft(): void {
-  if (!documentRecord.value || !workspace.value) return;
-  removeDraft(workspace.value.workspace_id, documentRecord.value.path);
-  source.value = documentRecord.value.content;
-  baseContent.value = documentRecord.value.content;
-  baseRevision.value = documentRecord.value.revision;
-  draftNotice.value = '';
-  conflict.value = null;
-  persistDraft();
+async function synchronize(): Promise<void> {
+  if (syncing || booting.value || unmounted || document.hidden) return;
+  syncing = true;
+  const controller = new AbortController();
+  syncController = controller;
+  const options = { signal: controller.signal };
+  const generation = loadGeneration;
+  const target = { ...route.value };
+  const baseline = baseRevision.value;
+  const wasSaving = saving.value;
+  const checks: Promise<unknown>[] = [];
+  const sameRoute = (): boolean => !unmounted && generation === loadGeneration;
+  checks.push(request<Workspace>('/api/workspace', options).then(value => {
+    if (sameRoute()) workspace.value = value;
+  }));
+  checks.push(request<PaperList>('/api/papers', options).then(value => {
+    if (sameRoute()) {
+      papers.value = value.papers;
+      paperErrors.value = value.errors;
+    }
+  }));
+  if (target.kind === 'document' && documentRecord.value && !wasSaving) {
+    const path = documentRecord.value.path;
+    checks.push(request<DocumentRecord>(`/api/documents?path=${encodeURIComponent(path)}`, options).then(latest => {
+      if (!sameRoute() || saving.value || baseRevision.value !== baseline) return;
+      const restored = deleted.value;
+      deleted.value = false;
+      if (restored) saveError.value = '';
+      if (latest.revision === baseline && !conflict.value) {
+        if (restored) scheduleSave();
+        return;
+      }
+      if (dirty.value || conflict.value) {
+        const firstConflict = !conflict.value;
+        conflict.value = latest;
+        clearSaveTimers();
+        if (firstConflict) conflictOpen.value = true;
+      } else {
+        setDocument(latest);
+      }
+    }).catch(caught => {
+      if (!sameRoute() || saving.value || baseRevision.value !== baseline) return;
+      if (caught instanceof ApiError && caught.status === 404) {
+        deleted.value = true;
+        clearSaveTimers();
+        saveError.value = '本地文件已删除，已停止自动保存。当前内容仍保留在页面中。';
+      } else throw caught;
+    }));
+    checks.push(request<DocumentItem[]>(`/api/backlinks?path=${encodeURIComponent(path)}`, options).then(items => {
+      if (sameRoute()) backlinks.value = items;
+    }));
+  }
+  if (target.kind === 'directory') {
+    checks.push(request<{ entries: DirectoryEntry[] }>(`/api/resources?from=${encodeURIComponent(target.from ?? 'README.md')}&path=${encodeURIComponent(target.path!)}`, options).then(value => {
+      if (sameRoute()) directoryEntries.value = value.entries;
+    }));
+  }
+  const query = searchQuery.value.trim();
+  if (searchOpen.value && query && !searching.value) {
+    checks.push(request<SearchResult[]>(`/api/search?q=${encodeURIComponent(query)}`, options).then(value => {
+      if (sameRoute() && searchQuery.value.trim() === query) searchResults.value = value;
+    }));
+  }
+  try {
+    const results = await Promise.allSettled(checks);
+    if (sameRoute()) {
+      const failed = results.find(result => result.status === 'rejected');
+      syncError.value = failed?.status === 'rejected' ? `同步失败：${describeError(failed.reason)}` : '';
+      document.title = `${currentTitle.value} · 知页`;
+    }
+  } finally { syncing = false; syncController = undefined; }
+}
+
+function onVisibilityChange(): void {
+  if (!document.hidden) { void synchronize(); if (dirty.value) void saveDocument(); }
 }
 
 function openSearch(): void { searchOpen.value = true; void nextTick(() => searchInput.value?.focus()); }
@@ -382,7 +517,7 @@ async function createDocument(): Promise<void> {
     const created = await request<DocumentRecord>('/api/documents', { method: 'POST', body: JSON.stringify({ path: newPath.value.trim(), content }) });
     await refreshWorkspace();
     newOpen.value = false;
-    await navigate({ kind: 'document', path: created.path });
+    if (!await navigate({ kind: 'document', path: created.path })) return;
     editing.value = true;
     toast('已从模板创建条目。');
   } catch (caught) { newError.value = describeError(caught); }
@@ -417,13 +552,12 @@ async function insertIntoNote(): Promise<void> {
       await refreshWorkspace();
     }
     if (!path) throw new Error('请选择目标笔记。');
-    await navigate({ kind: 'document', path });
+    if (!await navigate({ kind: 'document', path })) throw new Error('请先处理当前编辑。');
     if (error.value || !documentRecord.value) throw new Error(error.value || '目标笔记无法读取。');
     source.value = appendExcerpt(source.value, rebaseExcerpt(insertMarkdown.value, path));
     editing.value = true;
     insertOpen.value = false;
-    draftNotice.value = '摘录与来源链接已加入草稿，保存后写入文件。';
-    toast('摘录已加入笔记草稿。');
+    if (await saveDocument()) toast('摘录已加入笔记。');
   } catch (caught) { insertError.value = describeError(caught); }
   finally { inserting.value = false; }
 }
@@ -443,25 +577,35 @@ async function login(): Promise<void> {
 
 function onKeydown(event: KeyboardEvent): void {
   if (appearanceOpen.value) return;
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); void saveDocument(); }
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openSearch(); }
   if (event.key === 'Escape' && !loginOpen.value) { searchOpen.value = false; newOpen.value = false; insertOpen.value = false; conflictOpen.value = false; resourceView.value = null; }
 }
 
 function beforeUnload(event: BeforeUnloadEvent): void {
-  persistDraft();
-  if (dirty.value && draftNotice.value.startsWith('浏览器无法')) { event.preventDefault(); event.returnValue = ''; }
+  if (dirty.value || saving.value || conflict.value || paperReader.value?.hasPendingEdits) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
 }
 
 onMounted(() => {
+  clearLegacyDrafts();
   window.addEventListener('popstate', onPopstate);
   window.addEventListener('keydown', onKeydown);
   window.addEventListener('beforeunload', beforeUnload);
   window.addEventListener('knowledge-auth-required', requireLogin);
+  window.addEventListener('focus', onVisibilityChange);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  syncTimer = setInterval(() => { void synchronize(); }, 1500);
   void bootstrap();
 });
 onBeforeUnmount(() => {
-  persistDraft();
+  unmounted = true;
+  loadGeneration++;
+  clearSaveTimers();
+  clearInterval(syncTimer);
+  syncController?.abort();
   clearTimeout(searchTimer);
   clearTimeout(noticeTimer);
   searchController?.abort();
@@ -469,6 +613,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown);
   window.removeEventListener('beforeunload', beforeUnload);
   window.removeEventListener('knowledge-auth-required', requireLogin);
+  window.removeEventListener('focus', onVisibilityChange);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 </script>
 
@@ -492,9 +638,8 @@ onBeforeUnmount(() => {
         <div class="breadcrumb"><span>{{ route.kind === 'paper' || route.kind === 'library' ? '论文' : '知识库' }}</span><Icon name="chevron" :size="12" /><strong>{{ currentTitle }}</strong></div>
         <div class="topbar-actions">
           <template v-if="route.kind === 'document' && documentRecord">
-            <span class="save-state" :class="{ unsaved: dirty }"><span v-if="dirty" class="status-dot" /><Icon v-else name="check" :size="14" />{{ documentRecord.readonly ? '只读' : dirty ? '草稿未保存' : '已保存' }}</span>
+            <span class="save-state" :class="{ unsaved: dirty }"><span v-if="dirty" class="status-dot" /><Icon v-else name="check" :size="14" />{{ saveState }}</span>
             <div class="mode-control"><button :class="{ selected: !editing }" @click="editing = false"><Icon name="eye" :size="16" />阅读</button><button v-if="!documentRecord.readonly" :class="{ selected: editing }" @click="editing = true"><Icon name="edit" :size="16" />编辑</button></div>
-            <button v-if="!documentRecord.readonly" class="button primary compact" :disabled="!dirty || saving" @click="saveDocument"><Icon name="save" :size="16" />{{ saving ? '保存中…' : '保存' }}</button>
             <button class="icon-button" title="目录与引用" aria-label="目录与引用" :class="{ toggled: inspectorOpen }" @click="inspectorOpen = !inspectorOpen"><Icon name="list" /></button>
           </template>
           <button v-else class="button quiet compact" @click="openCreate"><Icon name="plus" :size="17" />新建条目</button>
@@ -503,7 +648,7 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
-      <div v-if="error" class="global-error" role="alert"><Icon name="alert" :size="18" /><span>{{ error }}</span><button class="text-button" @click="bootstrap">重试</button></div>
+      <div v-if="error || syncError" class="global-error" role="alert"><Icon name="alert" :size="18" /><span>{{ error || syncError }}</span><button class="text-button" @click="bootstrap">重试</button></div>
       <div v-if="booting || loading" class="loading-line" aria-label="正在读取" />
 
       <section v-if="route.kind === 'home'" class="home-view scroll-view">
@@ -523,18 +668,18 @@ onBeforeUnmount(() => {
 
       <section v-else-if="route.kind === 'document' && documentRecord && !loading" class="document-stage" :class="{ 'has-inspector': inspectorOpen, 'is-editing': editing }">
         <div class="document-main">
-          <div v-if="draftNotice" class="draft-banner" role="status"><Icon name="clock" :size="16" /><span>{{ draftNotice }}</span><button v-if="conflict" class="text-button" @click="conflictOpen = true">核对差异</button><button v-else class="text-button" @click="discardDraft">使用文件版本</button></div>
-          <div v-if="editing" class="editor-headings"><span>Markdown 源码<small>Ctrl / ⌘ + S 保存</small></span><span>实时预览</span></div>
+          <div v-if="saveError || conflict" class="sync-banner" role="alert"><Icon name="alert" :size="16" /><span>{{ conflict ? '本地文件有新的修改，请核对并合并。自动保存已暂停。' : saveError }}</span><button v-if="conflict" class="text-button" @click="conflictOpen = true">核对差异</button></div>
+          <div v-if="editing" class="editor-headings"><span>Markdown 源码<small>自动保存</small></span><span>实时预览</span></div>
           <div class="document-panes" :class="{ split: editing }">
-            <CodeEditor v-if="editing" v-model="source" @save="saveDocument" />
+            <CodeEditor v-if="editing" v-model="source" :readonly="deleted" />
             <div class="reading-pane"><div v-if="metadataEntries.length" class="document-metadata"><span v-for="([key, value]) in metadataEntries" :key="key" :title="key"><small>{{ key }}</small>{{ metadataText(value) }}</span></div><article class="markdown-document" @click="onMarkdownClick" v-html="rendered.html" /></div>
           </div>
-          <div class="document-statusbar"><span><Icon name="file" :size="13" />{{ documentRecord.path }}</span><span>{{ source.length.toLocaleString() }} 字符<span v-if="dirty"> · 草稿保存在此浏览器</span></span></div>
+          <div class="document-statusbar"><span><Icon name="file" :size="13" />{{ documentRecord.path }}</span><span>{{ source.length.toLocaleString() }} 字符</span></div>
         </div>
         <aside v-if="inspectorOpen" class="document-inspector" aria-label="文档目录与引用"><div class="inspector-heading"><Icon name="list" :size="17" /><h2>本页目录</h2><button class="icon-button" aria-label="关闭目录与引用" @click="inspectorOpen = false"><Icon name="close" :size="15" /></button></div><nav class="document-toc"><button v-for="heading in rendered.headings" :key="heading.id" :class="`heading-level-${heading.level}`" @click="scrollToAnchor(heading.id)">{{ heading.title }}</button><p v-if="!rendered.headings.length">正文尚无标题</p></nav><div class="inspector-heading backlink-heading"><Icon name="link" :size="17" /><h2>引用此页</h2><span>{{ backlinks.length }}</span></div><div class="backlinks"><button v-for="item in backlinks" :key="item.path" @click="openDocument(item.path)"><Icon name="file" :size="15" /><span>{{ item.title }}</span></button><p v-if="!backlinks.length">其他文档链接到此页后，会显示在这里。</p></div></aside>
       </section>
 
-      <section v-else-if="route.kind === 'paper' && route.paperId" class="paper-stage"><PaperReader :key="route.paperId" :paper-id="route.paperId" :initial-language="route.language" :annotation-id="route.annotationId" @insert-note="openInsertNote" @navigate="followLink" /></section>
+      <section v-else-if="route.kind === 'paper' && route.paperId" class="paper-stage"><PaperReader ref="paperReader" :key="route.paperId" :paper-id="route.paperId" :initial-language="route.language" :annotation-id="route.annotationId" @insert-note="openInsertNote" @navigate="followLink" /></section>
 
       <section v-else-if="route.kind === 'directory'" class="directory-view scroll-view"><div class="page-heading"><div><div class="eyebrow">目录浏览</div><h1><Icon name="folder" :size="28" />{{ route.path }}</h1><p>打开子目录、知识文档和授权资源。</p></div></div><div class="directory-list"><button v-for="entry in directoryEntries" :key="entry.path" @click="followLink(entry.path, route.from)"><Icon :name="entry.is_dir ? 'folder' : 'file'" :size="21" /><span>{{ entry.name }}</span><Icon name="chevron" :size="16" /></button><p v-if="!directoryEntries.length && !loading">此目录中没有可显示的文件。</p></div></section>
     </main>
@@ -546,9 +691,9 @@ onBeforeUnmount(() => {
 
     <div v-if="newOpen" class="modal-backdrop" @click.self="!creating && (newOpen = false)"><form class="dialog form-dialog" role="dialog" aria-modal="true" aria-labelledby="create-title" @submit.prevent="createDocument"><div class="dialog-header"><span class="dialog-symbol"><Icon name="plus" :size="23" /></span><button class="icon-button" type="button" aria-label="关闭新建窗口" @click="newOpen = false"><Icon name="close" /></button></div><h2 id="create-title">写一条新知识</h2><p class="dialog-description">选择现有模板，保留知识库的格式与元数据。</p><label>条目标题<input v-model="newTitle" required placeholder="例如：一个值得记录的概念" autofocus /></label><label>使用模板<select v-model="newTemplate"><option v-for="item in workspace?.templates" :key="item.path" :value="item.path">{{ item.title }} · {{ item.path }}</option><option v-if="!workspace?.templates.length" value="">空白 Markdown</option></select></label><label>文件路径<input v-model="newPath" required placeholder="knowledge/concepts/example.md" /><small>相对于知识库，使用小写英文、数字与连字符。</small></label><p v-if="newError" class="form-error" role="alert">{{ newError }}</p><footer class="dialog-actions"><button type="button" class="button" @click="newOpen = false">取消</button><button type="submit" class="button primary" :disabled="creating">{{ creating ? '创建中…' : '创建并编辑' }}</button></footer></form></div>
 
-    <div v-if="insertOpen" class="modal-backdrop" @click.self="!inserting && (insertOpen = false)"><form class="dialog form-dialog" role="dialog" aria-modal="true" aria-labelledby="insert-title" @submit.prevent="insertIntoNote"><div class="dialog-header"><span class="dialog-symbol"><Icon name="quote" :size="24" /></span><button class="icon-button" type="button" aria-label="关闭加入笔记窗口" @click="insertOpen = false"><Icon name="close" /></button></div><h2 id="insert-title">将摘录加入笔记</h2><p class="dialog-description">摘录、评论和来源链接会进入笔记草稿，由你核对并保存。</p><div class="tab-control"><button type="button" :class="{ selected: insertMode === 'existing' }" @click="insertMode = 'existing'">已有笔记</button><button type="button" :class="{ selected: insertMode === 'new' }" @click="insertMode = 'new'">新建论文笔记</button></div><label v-if="insertMode === 'existing'">目标笔记<select v-model="insertDestination" required><option disabled value="">选择一篇笔记</option><option v-for="item in writableDocuments" :key="item.path" :value="item.path">{{ item.title }} · {{ item.path }}</option></select></label><template v-else><label>笔记标题<input v-model="insertTitle" required /></label><label>文件路径<input v-model="insertPath" required /><small>从论文笔记模板创建，填写论文身份与来源链接。</small></label></template><details class="excerpt-preview"><summary>查看将插入的内容</summary><pre>{{ insertMarkdown }}</pre></details><p v-if="insertError" class="form-error" role="alert">{{ insertError }}</p><footer class="dialog-actions"><button type="button" class="button" @click="insertOpen = false">取消</button><button type="submit" class="button primary" :disabled="inserting">{{ inserting ? '正在准备…' : '加入草稿' }}</button></footer></form></div>
+    <div v-if="insertOpen" class="modal-backdrop" @click.self="!inserting && (insertOpen = false)"><form class="dialog form-dialog" role="dialog" aria-modal="true" aria-labelledby="insert-title" @submit.prevent="insertIntoNote"><div class="dialog-header"><span class="dialog-symbol"><Icon name="quote" :size="24" /></span><button class="icon-button" type="button" aria-label="关闭加入笔记窗口" @click="insertOpen = false"><Icon name="close" /></button></div><h2 id="insert-title">将摘录加入笔记</h2><p class="dialog-description">摘录、评论和来源链接会直接写入目标笔记。</p><div class="tab-control"><button type="button" :class="{ selected: insertMode === 'existing' }" @click="insertMode = 'existing'">已有笔记</button><button type="button" :class="{ selected: insertMode === 'new' }" @click="insertMode = 'new'">新建论文笔记</button></div><label v-if="insertMode === 'existing'">目标笔记<select v-model="insertDestination" required><option disabled value="">选择一篇笔记</option><option v-for="item in writableDocuments" :key="item.path" :value="item.path">{{ item.title }} · {{ item.path }}</option></select></label><template v-else><label>笔记标题<input v-model="insertTitle" required /></label><label>文件路径<input v-model="insertPath" required /><small>从论文笔记模板创建，填写论文身份与来源链接。</small></label></template><details class="excerpt-preview"><summary>查看将插入的内容</summary><pre>{{ insertMarkdown }}</pre></details><p v-if="insertError" class="form-error" role="alert">{{ insertError }}</p><footer class="dialog-actions"><button type="button" class="button" @click="insertOpen = false">取消</button><button type="submit" class="button primary" :disabled="inserting">{{ inserting ? '正在准备…' : '加入笔记' }}</button></footer></form></div>
 
-    <div v-if="conflictOpen && conflict" class="modal-backdrop"><section class="dialog conflict-dialog" role="dialog" aria-modal="true" aria-labelledby="conflict-title"><div class="dialog-header"><span class="dialog-symbol warning"><Icon name="alert" :size="23" /></span><button class="icon-button" aria-label="关闭冲突窗口，保留草稿" @click="conflictOpen = false"><Icon name="close" /></button></div><h2 id="conflict-title">文件已有新的修改</h2><p class="dialog-description">对照当前文件与草稿基线，将需要保留的内容合入右侧草稿。确认版本后，再保存文件。</p><details class="conflict-diff"><summary>当前文件相对草稿基线的变化（{{ conflictChanges.length }} 行）</summary><div v-for="row in conflictChanges" :key="row.line" class="diff-row"><span>{{ row.line }}</span><del>{{ row.before || ' ' }}</del><ins>{{ row.after || ' ' }}</ins></div></details><div class="conflict-columns"><section><h3>当前文件 <small>只读</small></h3><pre>{{ conflict.content }}</pre></section><section><h3>合并后的草稿 <small>可编辑</small></h3><CodeEditor v-model="source" label="合并后的草稿" /></section></div><footer class="dialog-actions"><button class="button" @click="conflictOpen = false">取消，保留草稿</button><button class="button primary" @click="acceptMergedVersion">已核对，采用当前版本</button></footer></section></div>
+    <div v-if="conflictOpen && conflict" class="modal-backdrop"><section class="dialog conflict-dialog" role="dialog" aria-modal="true" aria-labelledby="conflict-title"><div class="dialog-header"><span class="dialog-symbol warning"><Icon name="alert" :size="23" /></span><button class="icon-button" aria-label="关闭冲突窗口，保留当前编辑" @click="conflictOpen = false"><Icon name="close" /></button></div><h2 id="conflict-title">文件已有新的修改</h2><p class="dialog-description">对照磁盘文件与编辑基线，将需要保留的内容合入右侧。确认合并后自动写入文件。</p><details class="conflict-diff"><summary>当前文件相对编辑基线的变化（{{ conflictChanges.length }} 行）</summary><div v-for="row in conflictChanges" :key="row.line" class="diff-row"><span>{{ row.line }}</span><del>{{ row.before || ' ' }}</del><ins>{{ row.after || ' ' }}</ins></div></details><div class="conflict-columns"><section><h3>当前文件 <small>只读</small></h3><pre>{{ conflict.content }}</pre></section><section><h3>合并后的内容 <small>可编辑</small></h3><CodeEditor v-model="source" label="合并后的内容" /></section></div><footer class="dialog-actions"><button class="button" @click="conflictOpen = false">稍后处理</button><button class="button primary" @click="acceptMergedVersion">确认合并</button></footer></section></div>
 
     <div v-if="resourceView" class="modal-backdrop" @click.self="resourceView = null"><section class="dialog resource-dialog" role="dialog" aria-modal="true" aria-labelledby="resource-title"><div class="dialog-header"><h2 id="resource-title">{{ resourceView.name }}</h2><button class="icon-button" aria-label="关闭资源" @click="resourceView = null"><Icon name="close" /></button></div><pre v-if="resourceView.type === 'text'" class="resource-text">{{ resourceView.content }}</pre><img v-else-if="resourceView.type === 'image'" class="resource-image" :src="resourceView.url" :alt="resourceView.name" /><div v-else class="empty-state"><Icon name="file" :size="36" /><p>使用浏览器打开或下载这个文件。</p></div><footer class="dialog-actions"><a class="button" :href="resourceView.url" target="_blank" rel="noopener noreferrer">在新标签页打开<Icon name="external" :size="16" /></a><a class="button primary" :href="resourceView.url" :download="resourceView.name">下载文件</a></footer></section></div>
 
