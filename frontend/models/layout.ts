@@ -6,14 +6,13 @@ import type { ModelEdgeV1, ModelEdgeV2, ModelGraph, ModelNode, ModelNodeV2, Mode
 interface ModelPortShape { id: string; label?: string; shape: string }
 
 export type ModelFlowNodeData = {
-  model?: ModelNode;
+  model: ModelNode;
   expanded?: boolean;
   groupTitle?: string;
   inputShapes?: ModelPortShape[];
   outputShapes?: ModelPortShape[];
   statePrefix?: string;
   operands?: ModelOperand[];
-  weight?: ModelOperand;
 };
 
 export type ModelFlowNode = Node<ModelFlowNodeData, 'model'>;
@@ -23,7 +22,6 @@ export type ModelFlowEdge = Edge<{
   labelY?: number;
   sourcePort?: string;
   targetPort?: string;
-  weight?: boolean;
 }, 'data-flow'>;
 
 export interface ModelFlowLayout {
@@ -38,7 +36,6 @@ interface EdgeData {
   source: EdgeEndpoint;
   target: EdgeEndpoint;
   label?: string;
-  weight?: boolean;
 }
 
 const nodeWidth = 190;
@@ -141,17 +138,16 @@ function createNodeData(node: ModelNode, incoming: Map<string, string> | undefin
   };
 }
 
-function createElkNode(id: string, data: ModelFlowNodeData, parentId: string | undefined, selectedId?: string): ElkNode {
+function createElkNode(id: string, data: ModelFlowNodeData, parentId: string | undefined): ElkNode {
   const shapeRows = data.outputShapes?.length || data.inputShapes?.length || 0;
   const box: ElkNode = { id, width: nodeWidth, height: Math.max(nodeHeight, 52 + 14 * shapeRows) };
   const node = data.model;
-  if (!node || !isPortNode(node) || data.expanded) return box;
+  if (!isPortNode(node) || data.expanded) return box;
 
   const inputs = node.kind === 'input' && parentId ? ['value'] : node.inputs.map(port => port.id);
   const outputs = node.kind === 'output' && parentId ? ['value'] : node.outputs.map(port => port.id);
-  const operands = id === selectedId ? (data.operands ?? []).map((_operand, index) => `@operand/${index}`) : [];
   box.ports = [
-    ...inputs.concat(operands).map(port => elkPort(id, 'in', port)),
+    ...inputs.map(port => elkPort(id, 'in', port)),
     ...outputs.map(port => elkPort(id, 'out', port)),
   ];
   box.layoutOptions = { 'elk.portConstraints': 'FIXED_SIDE' };
@@ -162,7 +158,7 @@ function labelWidth(label: string): number {
   return Array.from(label).reduce((width, character) => width + ((character.codePointAt(0) ?? 0) > 127 ? 13 : 7), 10);
 }
 
-function buildElkGraph(model: ModelStructure, expanded: ReadonlySet<string>, selectedId?: string) {
+function buildElkGraph(model: ModelStructure, expanded: ReadonlySet<string>) {
   const graphById = new Map(model.graphs.map(graph => [graph.id, graph]));
   const nodeData = new Map<string, ModelFlowNodeData>();
   const edgeData = new Map<string, EdgeData>();
@@ -185,25 +181,12 @@ function buildElkGraph(model: ModelStructure, expanded: ReadonlySet<string>, sel
       data.expanded = child !== undefined && expanded.has(id);
       data.groupTitle = child?.title;
       nodeData.set(id, data);
-      const box = createElkNode(id, data, parentId, selectedId);
+      const box = createElkNode(id, data, parentId);
       if (child && data.expanded) {
         box.children = buildChildren(child, id, data.statePrefix);
         box.layoutOptions = groupOptions;
       }
       children.push(box);
-
-      if (id !== selectedId) continue;
-      for (const [index, operand] of (data.operands ?? []).entries()) {
-        const weightId = `${id}/@weight/${index}`;
-        nodeData.set(weightId, { weight: operand });
-        children.push({ id: weightId, width: nodeWidth, height: nodeHeight });
-        addEdge(`@weight-edge/${id}/${index}`, {
-          source: { node: weightId, elkId: weightId },
-          target: { node: id, elkId: portId(id, 'in', `@operand/${index}`), port: operand.symbol },
-          label: operand.symbol,
-          weight: true,
-        });
-      }
     }
     for (const [index, edge] of graph.edges.entries()) {
       const source = instanceId(parentId, edge.source);
@@ -269,8 +252,8 @@ async function arrangeGraph(graph: ElkNode): Promise<ElkNode> {
   }
 }
 
-export async function layoutModelGraph(model: ModelStructure, expanded: ReadonlySet<string>, selectedId?: string): Promise<ModelFlowLayout> {
-  const { graph, nodeData, edgeData } = buildElkGraph(model, expanded, selectedId);
+export async function layoutModelGraph(model: ModelStructure, expanded: ReadonlySet<string>): Promise<ModelFlowLayout> {
+  const { graph, nodeData, edgeData } = buildElkGraph(model, expanded);
   const arranged = await arrangeGraph(graph);
   const positions = new Map<string, Rect>();
   const nodes: ModelFlowNode[] = [];
@@ -287,7 +270,7 @@ export async function layoutModelGraph(model: ModelStructure, expanded: Readonly
       nodes.push({
         id: box.id, type: 'model', data, parentId, position: { x, y }, width, height,
         zIndex: data.expanded ? depth : undefined,
-        selectable: false, focusable: false, selected: box.id === selectedId,
+        selectable: false, focusable: false,
       });
       addNodes(box, depth + 1, box.id);
     }
@@ -304,14 +287,14 @@ export async function layoutModelGraph(model: ModelStructure, expanded: Readonly
     return {
       id: edge.id, type: 'data-flow', source: data.source.node, target: data.target.node, label: data.label,
       zIndex: edgeLayer, selectable: false,
-      ariaLabel: `从 ${source?.model?.label ?? source?.weight?.symbol} 流向 ${target?.model?.label}${data.label ? `，${data.label}` : ''}`,
-      domAttributes: { 'aria-roledescription': data.weight ? '权重连线' : '数据连线' },
-      markerEnd: { type: MarkerType.ArrowClosed, width: 11, height: 11, color: data.weight ? 'var(--model-weight-edge)' : undefined },
+      ariaLabel: `从 ${source?.model.label} 流向 ${target?.model.label}${data.label ? `，${data.label}` : ''}`,
+      domAttributes: { 'aria-roledescription': '数据连线' },
+      markerEnd: { type: MarkerType.ArrowClosed, width: 11, height: 11 },
       data: {
         path: edgePath(edge.sections),
         labelX: label?.x === undefined ? undefined : label.x + (label.width ?? 0) / 2,
         labelY: label?.y === undefined ? undefined : label.y + (label.height ?? 0) / 2,
-        sourcePort: data.source.port, targetPort: data.target.port, weight: data.weight,
+        sourcePort: data.source.port, targetPort: data.target.port,
       },
     };
   });

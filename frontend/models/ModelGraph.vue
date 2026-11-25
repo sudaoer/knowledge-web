@@ -24,7 +24,7 @@ const zoom = ref(1);
 const minZoom = 0.005;
 const maxZoom = 2.5;
 const ariaLabels: Partial<AriaLabelConfig> = {
-  'edge.a11yDescription.default': '实线连接数据端口，虚线连接权重和缓冲区。',
+  'edge.a11yDescription.default': '连线连接数据端口。',
   'handle.ariaLabel': '连线端点',
 };
 let layoutRequest = 0;
@@ -53,7 +53,7 @@ async function redraw(anchorId?: string): Promise<void> {
   loading.value = true;
   layoutFailed.value = false;
   try {
-    const next = await layoutModelGraph(props.model, expanded.value, selectedId.value);
+    const next = await layoutModelGraph(props.model, expanded.value);
     if (request !== layoutRequest) return;
     const from = anchorId ? layout.value?.positions.get(anchorId) : undefined;
     const to = anchorId ? next.positions.get(anchorId) : undefined;
@@ -78,10 +78,8 @@ async function redraw(anchorId?: string): Promise<void> {
 
 function selectNode(id?: string): void {
   if (selectedId.value === id) return;
-  const anchor = id ?? selectedId.value;
   selectedId.value = id;
   publishSelection();
-  void redraw(anchor);
 }
 
 function toggleNode(id: string): void {
@@ -129,7 +127,7 @@ function panCanvas(event: KeyboardEvent): void {
 }
 
 function visibleShapes(data: ModelFlowNodeData) {
-  return data.model?.kind === 'output' && data.inputShapes?.length ? data.inputShapes : data.outputShapes ?? [];
+  return data.model.kind === 'output' && data.inputShapes?.length ? data.inputShapes : data.outputShapes ?? [];
 }
 
 watch(() => props.model, () => {
@@ -147,10 +145,7 @@ defineExpose({ toggleNode });
 <template>
   <section class="model-graph-panel" aria-label="模型结构图">
     <div class="model-graph-toolbar">
-      <div class="model-graph-legend" aria-label="连线图例">
-        <span>数据流</span>
-        <span class="model-weight-legend">权重和缓冲区</span>
-      </div>
+      <span class="model-graph-legend">数据流</span>
       <div class="model-graph-controls" role="group" aria-label="画布缩放">
         <button class="button compact" type="button" aria-label="缩小" title="缩小" :disabled="!activeFlow || zoom <= minZoom" @click="activeFlow?.zoomOut()">−</button>
         <span class="model-zoom">{{ Math.round(zoom * 100) }}%</span>
@@ -198,7 +193,6 @@ defineExpose({ toggleNode });
           <template v-if="data">
             <Handle type="target" :position="Position.Top" :connectable="false" />
             <div
-              v-if="data.model"
               class="model-node"
               :class="[data.model.kind, data.model.trainability, { selected: selectedId === id, 'model-node-group': data.expanded }]"
               :data-model-node-id="id"
@@ -236,17 +230,13 @@ defineExpose({ toggleNode });
                 </button>
               </div>
             </div>
-            <div v-else-if="data.weight" class="model-weight-node" :data-model-weight-key="data.weight.state_key" :title="data.weight.state_key">
-              <strong>{{ data.weight.symbol }}</strong>
-              <code>[{{ data.weight.shape.join(',') }}]</code>
-            </div>
             <Handle type="source" :position="Position.Bottom" :connectable="false" />
           </template>
         </template>
         <template #edge-data-flow="{ source, target, data, label, markerEnd }">
           <BaseEdge
             v-if="data"
-            :class="data.weight ? 'model-weight-edge' : 'model-data-edge'"
+            class="model-data-edge"
             :data-model-edge-source="source"
             :data-model-edge-target="target"
             :data-model-edge-source-port="data.sourcePort"
@@ -257,7 +247,7 @@ defineExpose({ toggleNode });
             :label-y="data.labelY"
             :marker-end="markerEnd"
             :interaction-width="0"
-            :label-style="{ fill: data.weight ? 'var(--warning)' : 'var(--muted)', fontSize: '12px' }"
+            :label-style="{ fill: 'var(--muted)', fontSize: '12px' }"
             :label-bg-style="{ fill: 'var(--surface-alt)' }"
           />
         </template>
@@ -294,10 +284,8 @@ defineExpose({ toggleNode });
 .model-graph-controls .button { white-space: nowrap; }
 .model-graph-controls .button:focus-visible { outline-offset: 0; }
 .model-graph-controls .button[aria-label] { min-width: 32px; padding-inline: 6px; font-size: 15px; }
-.model-graph-legend { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.model-graph-legend span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-.model-graph-legend span::before { content: ''; width: 14px; border-top: 1.5px solid var(--accent); }
-.model-graph-legend .model-weight-legend::before { border-color: var(--warning); border-top-style: dashed; }
+.model-graph-legend { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.model-graph-legend::before { content: ''; width: 14px; border-top: 1.5px solid var(--accent); }
 .model-zoom { min-width: 3.5em; text-align: center; font-variant-numeric: tabular-nums; }
 .model-canvas {
   height: clamp(350px, calc(100dvh - 355px), 640px);
@@ -307,13 +295,11 @@ defineExpose({ toggleNode });
 .model-canvas:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
 .model-flow {
   --model-edge: color-mix(in srgb, var(--accent) 67%, var(--surface));
-  --model-weight-edge: var(--warning);
   --xy-edge-stroke: var(--model-edge);
   --xy-edge-stroke-width: 1.45;
   --xy-attribution-background-color: var(--surface);
 }
 .model-flow :deep(.vue-flow__edge-path) { stroke-linejoin: round; }
-.model-flow :deep(.model-weight-edge) { stroke: var(--model-weight-edge); stroke-dasharray: 5 4; }
 .model-flow :deep(.vue-flow__handle) { visibility: hidden; }
 .model-layout-status {
   position: absolute;
@@ -365,7 +351,7 @@ defineExpose({ toggleNode });
 .model-node-select { flex: 1; min-width: 0; padding: 3px 2px; text-align: left; display: grid; gap: 2px; }
 .model-node-title strong { font-size: 14px; line-height: 1.2; font-weight: 600; overflow-wrap: anywhere; }
 .model-node-shape { display: flex; flex-wrap: nowrap; align-items: baseline; gap: 5px; min-width: 0; white-space: nowrap; }
-.model-node-shape, .model-node-kind, .model-weight-node code { font-size: 11px; line-height: 1.2; color: var(--muted); }
+.model-node-shape, .model-node-kind { font-size: 11px; line-height: 1.2; color: var(--muted); }
 .model-node-shape code { overflow: hidden; text-overflow: ellipsis; }
 .model-expand-toggle {
   display: grid;
@@ -380,19 +366,4 @@ defineExpose({ toggleNode });
 }
 .model-expand-toggle:hover { background: var(--hover); }
 .model-expand-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
-.model-weight-node {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 3px;
-  width: 100%;
-  height: 100%;
-  padding: 5px 9px;
-  border: 1px dashed var(--warning);
-  border-radius: 5px;
-  background: var(--warning-bg);
-  color: var(--warning);
-  font-size: 12px;
-  pointer-events: auto;
-}
 </style>

@@ -162,6 +162,20 @@ def data_edge(canvas: Locator, source: str, target: str) -> Locator:
     return canvas.locator(f'[data-model-edge-source="{source}"][data-model-edge-target="{target}"]')
 
 
+def canvas_geometry(canvas: Locator) -> object:
+    return canvas.evaluate("""element => ({
+        viewport: element.querySelector('.vue-flow__viewport').style.transform,
+        nodes: [...element.querySelectorAll('.vue-flow__node')].map(node => {
+            const {x, y, width, height} = node.getBoundingClientRect()
+            return [node.dataset.id, node.style.transform, x, y, width, height]
+        }),
+        edges: [...element.querySelectorAll('.vue-flow__edge-path')].map(edge => [
+            edge.dataset.modelEdgeSource, edge.dataset.modelEdgeSourcePort,
+            edge.dataset.modelEdgeTarget, edge.dataset.modelEdgeTargetPort, edge.getAttribute('d'),
+        ]),
+    })""")
+
+
 @pytest.mark.parametrize(("width", "height"), [(1440, 1000), (1024, 768)])
 def test_model_browser_routes_and_graph(
     browser_scenario: BrowserScenario, browser_page: Page, width: int, height: int,
@@ -226,7 +240,7 @@ def test_model_browser_routes_and_graph(
 
 
 @pytest.mark.parametrize(("width", "height"), [(1440, 1000), (1024, 768)])
-def test_model_ports_expand_inline_and_show_selected_weights(
+def test_model_ports_expand_inline_and_keep_canvas_on_selection(
     browser_scenario: BrowserScenario, browser_page: Page, width: int, height: int,
 ) -> None:
     scenario, page = browser_scenario, browser_page
@@ -271,28 +285,38 @@ def test_model_ports_expand_inline_and_show_selected_weights(
     expect(linear_first).to_be_visible()
     expect(data_edge(canvas, "block-1/x", "block-1/affine/x")).to_have_count(1)
     fit.click()
-    linear_first.click()
-    details = page.locator(".model-node-details")
-    weights = canvas.locator("[data-model-weight-key]")
-    expect(weights).to_have_count(2)
-    expect(canvas.locator('[data-model-weight-key="blocks.0.affine.weight"]')).to_be_visible()
-    expect(details.locator(".model-operation-expression")).to_have_text("y = x @ W.T + b")
-    expect(details).to_contain_text("blocks.0.affine.weight")
-    expect(canvas.locator(".model-weight-edge")).to_have_count(2)
-
-    fit.click()
     affine_second.get_by_role("button", name="展开 仿射模块", exact=True).click()
     linear_second = model_node(canvas, "block-2/affine/linear")
     expect(linear_second).to_be_visible()
+    expect(data_edge(canvas, "block-2/x", "block-2/affine/x")).to_have_count(1)
     fit.click()
-    linear_second.click()
-    expect(canvas.locator('[data-model-weight-key="blocks.1.affine.weight"]')).to_be_visible()
-    expect(canvas.locator('[data-model-weight-key="blocks.0.affine.weight"]')).to_have_count(0)
-    expect(weights).to_have_count(2)
+    zoom_before_selection = zoom.inner_text()
+    page.get_by_role("button", name="缩小", exact=True).click()
+    expect(zoom).not_to_have_text(zoom_before_selection)
+    expect(canvas).to_have_attribute("aria-busy", "false")
+    before_selection = canvas_geometry(canvas)
+
+    details = page.locator(".model-node-details")
+    affine_first.get_by_role("button", name="仿射模块", exact=True).click()
+    expect(details).to_contain_text("blocks.0.affine")
+    expect(canvas).to_have_attribute("aria-busy", "false")
+    assert canvas_geometry(canvas) == before_selection
+
+    linear_first.get_by_role("button", name="线性投影", exact=True).click()
+    expect(details.locator(".model-operation-expression")).to_have_text("y = x @ W.T + b")
+    expect(details.locator(".model-operand-key")).to_have_text(["blocks.0.affine.weight", "blocks.0.affine.bias"])
+    expect(canvas).to_have_attribute("aria-busy", "false")
+    assert canvas_geometry(canvas) == before_selection
+
+    linear_second.get_by_role("button", name="线性投影", exact=True).click()
+    expect(details.locator(".model-operand-key")).to_have_text(["blocks.1.affine.weight", "blocks.1.affine.bias"])
+    expect(canvas).to_have_attribute("aria-busy", "false")
+    assert canvas_geometry(canvas) == before_selection
+
     fit.click()
     second.get_by_role("button", name="折叠 处理块 2", exact=True).click()
     expect(linear_second).to_have_count(0)
-    expect(weights).to_have_count(0)
+    expect(details.locator(".model-operand-key")).to_have_count(0)
     expect(linear_first).to_be_visible()
     expect(data_edge(canvas, "block-1/y", "block-2")).to_have_count(1)
     assert_no_horizontal_overflow(page)
