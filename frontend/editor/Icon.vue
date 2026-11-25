@@ -11,6 +11,7 @@ const paths: Record<string, string[]> = {
   arrow: ['M5 12h14M13 6l6 6-6 6'],
   folder: ['M3 6h7l2 3h9v11H3z'],
   grid: ['M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z'],
+  model: ['M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4M6 16v-4h12v4'],
   edit: ['M14 5l5 5M4 20l5-1L21 7l-5-5L4 14z'],
   eye: ['M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7', 'M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0'],
   check: ['M5 12l4 4L19 6'],

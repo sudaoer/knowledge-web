@@ -57,8 +57,9 @@ export interface SearchResult {
   annotation_id?: string;
 }
 export interface ResolveResult {
-  kind: 'document' | 'paper' | 'annotation' | 'resource' | 'external' | 'missing' | 'denied' | 'directory';
+  kind: 'document' | 'paper' | 'annotation' | 'resource' | 'external' | 'missing' | 'denied' | 'directory' | 'model';
   path?: string;
+  model_id?: string;
   paper_id?: string;
   language?: string;
   anchor?: string;

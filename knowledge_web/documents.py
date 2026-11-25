@@ -21,6 +21,8 @@ from fastapi import HTTPException
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
+from .model_structures import MODEL_DIRECTORY, model_id_from_filename
+
 
 type JsonValue = str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]
 
@@ -43,6 +45,7 @@ class ResolvedLink(TypedDict):
     kind: str
     path: NotRequired[str]
     paper_id: NotRequired[str]
+    model_id: NotRequired[str]
     annotation_id: NotRequired[str]
     language: NotRequired[str]
     anchor: NotRequired[str]
@@ -412,6 +415,9 @@ class DocumentStore:
                 paper_id = cast(dict[str, object], payload).get("paper_id")
                 if isinstance(paper_id, str):
                     result["paper_id"] = paper_id
+        elif path.parent == self.root / MODEL_DIRECTORY and (model_id := model_id_from_filename(path.name)) is not None:
+            result["kind"] = "model"
+            result["model_id"] = model_id
         elif path.suffix.lower() == ".md":
             result["kind"] = "document"
         return result

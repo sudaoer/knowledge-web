@@ -19,6 +19,7 @@ from starlette.types import ASGIApp
 from .annotations import AnnotationStore, expected_revision
 from .config import AppConfig, check_password
 from .documents import DocumentStore
+from .model_structures import ModelCatalog, ModelStructure, ModelStructureStore
 from .models import Annotation, ContentInput, CreateDocumentInput, SessionInput
 from .papers import PaperStore
 from .search import SearchStore
@@ -75,6 +76,7 @@ class AccessMiddleware(BaseHTTPMiddleware):
 def create_app(config: AppConfig) -> FastAPI:
     app = FastAPI(title="知识库与论文批注", docs_url=None, redoc_url=None)
     documents = DocumentStore(config.knowledge_root, config.readonly_roots)
+    model_structures = ModelStructureStore(config.knowledge_root)
     papers = PaperStore(config.knowledge_root, config.pdf2html_root)
     annotations = AnnotationStore(config.knowledge_root, papers)
     search = SearchStore(documents, papers, annotations)
@@ -151,6 +153,14 @@ def create_app(config: AppConfig) -> FastAPI:
         if mime == "application/octet-stream":
             return FileResponse(resolved, media_type=mime, filename=resolved.name)
         return FileResponse(resolved, media_type=mime)
+
+    @app.get("/api/models")
+    def model_catalog() -> ModelCatalog:
+        return model_structures.list_models()
+
+    @app.get("/api/models/{model_id}", response_model_exclude_none=True)
+    def model_structure(model_id: str) -> ModelStructure:
+        return model_structures.get(model_id)
 
     @app.get("/api/papers")
     def paper_list() -> Any:

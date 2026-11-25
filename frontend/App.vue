@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, watchEffect } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, watchEffect } from 'vue';
 import { ApiError, request, type DirectoryEntry, type DocumentItem, type DocumentRecord, type PaperList, type PaperSummary, type ResolveResult, type SearchResult, type Workspace } from './api';
 import PaperReader from './PaperReader.vue';
 import CodeEditor from './editor/CodeEditor.vue';
@@ -10,12 +10,13 @@ import { renderDocument } from './editor/markdown';
 import AppearanceDialog from './AppearanceDialog.vue';
 import { appearanceKey, applyAppearance, createAppearance } from './appearance';
 
+const ModelBrowser = defineAsyncComponent(() => import('./models/ModelBrowser.vue'));
 const appearance = createAppearance();
 provide(appearanceKey, appearance);
 watchEffect(() => applyAppearance(appearance.settings.value));
 const appearanceOpen = ref(false);
 
-interface Route { kind: 'home' | 'library' | 'document' | 'paper' | 'directory'; path?: string; paperId?: string; language?: string; annotationId?: string; anchor?: string; from?: string }
+interface Route { kind: 'home' | 'library' | 'document' | 'paper' | 'directory' | 'models'; path?: string; paperId?: string; language?: string; annotationId?: string; anchor?: string; from?: string; modelId?: string }
 interface ResourceView { name: string; url: string; type: 'text' | 'image' | 'other'; content: string }
 
 function readRoute(): Route {
@@ -23,6 +24,8 @@ function readRoute(): Route {
   if (params.has('paper')) return { kind: 'paper', paperId: params.get('paper')!, language: params.get('lang') ?? 'zh-CN', annotationId: params.get('annotation') ?? undefined, anchor: location.hash };
   if (params.has('doc')) return { kind: 'document', path: params.get('doc')!, anchor: location.hash };
   if (params.has('directory')) return { kind: 'directory', path: params.get('directory')!, from: params.get('from') ?? 'README.md' };
+  if (params.has('model')) return { kind: 'models', modelId: params.get('model') || undefined };
+  if (params.get('view') === 'models') return { kind: 'models' };
   return { kind: params.get('view') === 'library' ? 'library' : 'home' };
 }
 
@@ -100,6 +103,7 @@ const currentTitle = computed(() => {
   if (route.value.kind === 'document') return workspace.value?.documents.find(item => item.path === route.value.path)?.title ?? route.value.path?.split('/').at(-1) ?? '知识条目';
   if (route.value.kind === 'paper') return selectedPaper.value?.title_zh || selectedPaper.value?.title || '论文阅读';
   if (route.value.kind === 'directory') return route.value.path ?? '文件目录';
+  if (route.value.kind === 'models') return '模型结构';
   return route.value.kind === 'library' ? '论文书架' : '知识工作台';
 });
 const writableDocuments = computed(() => (workspace.value?.documents ?? []).filter(item => !item.readonly && !item.path.startsWith('templates/')));
@@ -191,6 +195,10 @@ function routeUrl(target: Route): string {
   }
   if (target.kind === 'library') params.set('view', 'library');
   if (target.kind === 'directory') { params.set('directory', target.path!); params.set('from', target.from ?? 'README.md'); }
+  if (target.kind === 'models') {
+    if (target.modelId) params.set('model', target.modelId);
+    else params.set('view', 'models');
+  }
   return `${location.pathname}${params.size ? `?${params.toString()}` : ''}${target.anchor ? (target.anchor.startsWith('#') ? target.anchor : `#${target.anchor}`) : ''}`;
 }
 
@@ -255,6 +263,7 @@ async function loadRoute(target: Route): Promise<void> {
 
 function openDocument(path: string): void { void navigate({ kind: 'document', path }); }
 function openPaper(paperId: string, anchor?: string, annotationId?: string): void { void navigate({ kind: 'paper', paperId, language: 'zh-CN', anchor, annotationId }); }
+function openModel(modelId?: string): void { void navigate({ kind: 'models', modelId }); }
 async function onPopstate(): Promise<void> {
   const generation = ++navigationGeneration;
   const target = readRoute();
@@ -287,12 +296,14 @@ async function followLink(href: string, from?: string): Promise<void> {
     const params = url.searchParams;
     if (params.has('paper')) { await navigate({ kind: 'paper', paperId: params.get('paper')!, language: params.get('lang') ?? 'zh-CN', annotationId: params.get('annotation') ?? undefined, anchor: url.hash }); return; }
     if (params.has('doc')) { await navigate({ kind: 'document', path: params.get('doc')!, anchor: url.hash }); return; }
+    if (params.has('model') || params.get('view') === 'models') { await navigate({ kind: 'models', modelId: params.get('model') || undefined }); return; }
   }
   const fromPath = from ?? (route.value.kind === 'paper' ? `library/papers/${route.value.paperId}/paper.${route.value.language === 'en' ? 'en' : 'zh-CN'}.md` : documentRecord.value?.path ?? route.value.from ?? 'README.md');
   try {
     const resolved = await request<ResolveResult>(`/api/resolve?from=${encodeURIComponent(fromPath)}&href=${encodeURIComponent(href)}`);
     if (resolved.kind === 'document' && resolved.path) await navigate({ kind: 'document', path: resolved.path, anchor: resolved.anchor });
     else if (resolved.kind === 'paper' && resolved.paper_id) await navigate({ kind: 'paper', paperId: resolved.paper_id, language: resolved.language ?? 'zh-CN', anchor: resolved.anchor });
+    else if (resolved.kind === 'model' && resolved.model_id) await navigate({ kind: 'models', modelId: resolved.model_id });
     else if (resolved.kind === 'annotation' && resolved.annotation_id) {
       const result = await request<{ annotation: { paper_id: string }; current_paper_id?: string }>(`/api/annotations/${encodeURIComponent(resolved.annotation_id)}`);
       await navigate({ kind: 'paper', paperId: result.current_paper_id ?? result.annotation.paper_id, language: 'zh-CN', annotationId: resolved.annotation_id });
@@ -626,6 +637,7 @@ onBeforeUnmount(() => {
       <nav class="main-nav" aria-label="主要视图">
         <button :class="{ active: route.kind === 'home' }" @click="navigate({ kind: 'home' })"><Icon name="home" :size="18" /><span>知识工作台</span></button>
         <button :class="{ active: route.kind === 'library' || route.kind === 'paper' }" @click="navigate({ kind: 'library' })"><Icon name="book" :size="18" /><span>论文书架</span><small>{{ papers.length }}</small></button>
+        <button :class="{ active: route.kind === 'models' }" :aria-current="route.kind === 'models' ? 'page' : undefined" @click="openModel()"><Icon name="model" :size="18" /><span>模型结构</span></button>
       </nav>
       <div class="sidebar-section-title"><span>知识目录</span><button class="icon-button" title="新建条目" aria-label="新建条目" @click="openCreate"><Icon name="plus" :size="17" /></button></div>
       <div class="tree-scroll"><DocumentTree :documents="workspace?.documents ?? []" :selected="route.path" @select="openDocument" /><p v-if="booting" class="sidebar-hint">正在打开知识库…</p></div>
@@ -680,6 +692,8 @@ onBeforeUnmount(() => {
       </section>
 
       <section v-else-if="route.kind === 'paper' && route.paperId" class="paper-stage"><PaperReader ref="paperReader" :key="route.paperId" :paper-id="route.paperId" :initial-language="route.language" :annotation-id="route.annotationId" @insert-note="openInsertNote" @navigate="followLink" /></section>
+
+      <ModelBrowser v-else-if="route.kind === 'models' && workspace && !loginOpen" :model-id="route.modelId" @select="openModel" @navigate="followLink" />
 
       <section v-else-if="route.kind === 'directory'" class="directory-view scroll-view"><div class="page-heading"><div><div class="eyebrow">目录浏览</div><h1><Icon name="folder" :size="28" />{{ route.path }}</h1><p>打开子目录、知识文档和授权资源。</p></div></div><div class="directory-list"><button v-for="entry in directoryEntries" :key="entry.path" @click="followLink(entry.path, route.from)"><Icon :name="entry.is_dir ? 'folder' : 'file'" :size="21" /><span>{{ entry.name }}</span><Icon name="chevron" :size="16" /></button><p v-if="!directoryEntries.length && !loading">此目录中没有可显示的文件。</p></div></section>
     </main>

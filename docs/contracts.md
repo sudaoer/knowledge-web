@@ -9,8 +9,31 @@
 - `POST /api/documents` 请求 `{path,content}` 创建，已有文件返回 409。
 - `PUT /api/documents?path=...` 请求 `{content}`，响应更新后文档；缺 If-Match 为 428，冲突为 412。
 - `GET /api/backlinks?path=...` → `[{path,title,readonly}]`。
-- `GET /api/resolve?from=...&href=...` → `{kind,path?,paper_id?,language?,anchor?,href?,message?}`，kind 为 document/paper/annotation/resource/external/missing/denied/directory。
+- `GET /api/resolve?from=...&href=...` → `{kind,path?,paper_id?,language?,anchor?,href?,message?,model_id?}`，kind 为 document/paper/annotation/resource/external/missing/denied/directory/model。
 - `GET /api/resources?from=...&path=...` 提供授权文件；目录返回 `{kind:"directory",entries:[{name,path,is_dir}]}`。
+
+## 模型结构
+
+- `GET /api/models` 返回 `{models:[{id,title,version,summary}],errors:[{id,message}]}`。
+- `GET /api/models/{id}` 返回对应结构文件。文件缺失返回 404，格式或结构错误返回 422。
+- `/?view=models` 打开目录，`/?model=<id>` 打开模型。指向结构文件的 Markdown 相对链接也会打开模型。
+
+将 UTF-8 JSON 保存到知识库根目录下的 `models/<id>.model.json`。服务从该目录读取文件。
+模型标识、图标识和节点标识使用小写英文、数字和连字符。模型标识与文件名一致。
+
+| 字段 | 内容 |
+| --- | --- |
+| `schema_version` | 固定为 `1` |
+| `id`、`title`、`version`、`summary` | 模型标识、标题、版本和简述 |
+| `parameters`、`trainable_parameters` | 总参数量及可选的可训练参数量 |
+| `sources` | 来源列表。条目含 `label`、`reference`、可选的 `href`。链接使用 HTTPS 或指向知识库内文件的相对路径，基准为模型文件所在目录 |
+| `graphs` | 图列表。每个图含 `id`、`title`、`nodes`、`edges`。总览图的标识为 `overview` |
+
+节点必填 `id`、`label`、`kind`，其中 `kind` 取 `input`、`module` 或 `output`。
+可选字段 `shape`、`parameter_count`、`trainability`、`description`、`detail_graph`
+分别记录张量形状、参数量、可训练状态（`frozen` 或 `trainable`）、节点说明及关联子图标识。
+连线使用同一图内的 `source` 和 `target` 节点标识，可附 `label`。前向图和子图引用均为有向无环图，
+子图可以从总览进入。
 
 ## 论文
 
