@@ -10,31 +10,92 @@ export interface ModelCatalog {
   errors: { id: string; message: string }[];
 }
 
-export interface ModelNode {
+export type Trainability = 'frozen' | 'trainable';
+
+interface ModelNodeBase {
   id: string;
   label: string;
   kind: 'input' | 'module' | 'output';
-  shape?: string;
   parameter_count?: number;
-  trainability?: 'frozen' | 'trainable';
+  trainability?: Trainability;
   description?: string;
   detail_graph?: string;
 }
 
-export interface ModelGraph {
-  id: string;
-  title: string;
-  nodes: ModelNode[];
-  edges: { source: string; target: string; label?: string }[];
+export interface ModelNodeV1 extends ModelNodeBase {
+  shape?: string;
 }
 
-export interface ModelStructure extends ModelSummary {
-  schema_version: 1;
+export interface ModelPort {
+  id: string;
+  label?: string;
+}
+
+export interface ModelOutputPort extends ModelPort {
+  shape: number[];
+}
+
+export interface ModelOperand {
+  symbol: string;
+  state_key: string;
+  kind: 'parameter' | 'buffer';
+  shape: number[];
+}
+
+export interface ModelNodeV2 extends ModelNodeBase {
+  inputs: ModelPort[];
+  outputs: ModelOutputPort[];
+  state_prefix?: string;
+  operation?: { expression: string; operands?: ModelOperand[] };
+}
+
+export type ModelNode = ModelNodeV1 | ModelNodeV2;
+
+interface ModelGraphBase {
+  id: string;
+  title: string;
+}
+
+export interface ModelEdgeV1 {
+  source: string;
+  target: string;
+  label?: string;
+}
+
+export interface ModelEdgeV2 extends ModelEdgeV1 {
+  source_port: string;
+  target_port: string;
+}
+
+export interface ModelGraphV1 extends ModelGraphBase {
+  nodes: ModelNodeV1[];
+  edges: ModelEdgeV1[];
+}
+
+export interface ModelGraphV2 extends ModelGraphBase {
+  nodes: ModelNodeV2[];
+  edges: ModelEdgeV2[];
+}
+
+export type ModelGraph = ModelGraphV1 | ModelGraphV2;
+
+interface ModelStructureBase extends ModelSummary {
   parameters: number;
   trainable_parameters?: number;
   sources: { label: string; reference: string; href?: string }[];
-  graphs: ModelGraph[];
 }
+
+export interface ModelStructureV1 extends ModelStructureBase {
+  schema_version: 1;
+  graphs: ModelGraphV1[];
+}
+
+export interface ModelStructureV2 extends ModelStructureBase {
+  schema_version: 2;
+  graphs: ModelGraphV2[];
+}
+
+export type ModelStructure = ModelStructureV1 | ModelStructureV2;
 
 export const nodeKinds: Record<ModelNode['kind'], string> = {
   input: '输入',
@@ -42,7 +103,7 @@ export const nodeKinds: Record<ModelNode['kind'], string> = {
   output: '输出',
 };
 
-export const trainabilityLabels: Record<NonNullable<ModelNode['trainability']>, string> = {
+export const trainabilityLabels: Record<Trainability, string> = {
   frozen: '冻结',
   trainable: '可训练',
 };

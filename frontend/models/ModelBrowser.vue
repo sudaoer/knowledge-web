@@ -3,6 +3,7 @@ import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import { request } from '../api';
 import Icon from '../editor/Icon.vue';
 import ModelGraphView from './ModelGraph.vue';
+import type { ModelFlowNode } from './layout';
 import { nodeKinds, trainabilityLabels, type ModelCatalog, type ModelStructure } from './types';
 
 const props = defineProps<{ modelId?: string }>();
@@ -10,8 +11,6 @@ const emit = defineEmits<{
   select: [id: string | undefined];
   navigate: [href: string, from: string];
 }>();
-
-interface GraphFrame { id: string; nodeId?: string }
 
 const catalog = shallowRef<ModelCatalog>();
 const model = shallowRef<ModelStructure>();
@@ -21,13 +20,17 @@ const catalogError = ref('');
 const modelError = ref('');
 const catalogRevision = ref(0);
 const modelRevision = ref(0);
-const graphTrail = ref<GraphFrame[]>([{ id: 'overview' }]);
 const pageHeading = ref<HTMLHeadingElement>();
-const graphHeading = ref<HTMLHeadingElement>();
+const graphView = ref<InstanceType<typeof ModelGraphView>>();
+const selectedNode = shallowRef<ModelFlowNode>();
 const models = computed(() => catalog.value?.models ?? []);
-const frame = computed(() => graphTrail.value[graphTrail.value.length - 1]!);
-const graph = computed(() => model.value?.graphs.find(item => item.id === frame.value.id));
-const selectedNode = computed(() => graph.value?.nodes.find(node => node.id === frame.value.nodeId));
+const overview = computed(() => model.value?.graphs.find(item => item.id === 'overview'));
+const selectedData = computed(() => selectedNode.value?.data);
+const selectedModel = computed(() => selectedData.value?.model);
+const selectedOperation = computed(() => {
+  const node = selectedModel.value;
+  return node && 'operation' in node ? node.operation : undefined;
+});
 const parameters = new Intl.NumberFormat('zh-CN');
 
 function errorMessage(error: unknown): string {
@@ -53,7 +56,7 @@ watch([() => !props.modelId, catalogRevision], async ([showCatalog, revision], [
 watch([() => props.modelId, modelRevision], async ([id], _, onCleanup) => {
   model.value = undefined;
   modelError.value = '';
-  graphTrail.value = [{ id: 'overview' }];
+  selectedNode.value = undefined;
   loadingModel.value = Boolean(id);
   if (!id) return;
 
@@ -78,20 +81,8 @@ function selectModel(event: Event): void {
   emit('select', (event.currentTarget as HTMLSelectElement).value);
 }
 
-function selectNode(id?: string): void {
-  frame.value.nodeId = id;
-}
-
-async function openDetail(id: string): Promise<void> {
-  graphTrail.value.push({ id });
-  await nextTick();
-  graphHeading.value?.focus();
-}
-
-async function goBack(): Promise<void> {
-  graphTrail.value.pop();
-  await nextTick();
-  graphHeading.value?.focus();
+function toggleSelectedNode(): void {
+  if (selectedNode.value) graphView.value?.toggleNode(selectedNode.value.id);
 }
 </script>
 
@@ -152,35 +143,70 @@ async function goBack(): Promise<void> {
         <button class="button compact" type="button" @click="modelRevision++">重试</button>
       </div>
 
-      <template v-if="model && graph">
+      <template v-if="model && overview">
         <dl class="model-specs">
           <div><dt>版本</dt><dd>{{ model.version }}</dd></div>
           <div><dt>总参数</dt><dd>{{ parameters.format(model.parameters) }}</dd></div>
           <div v-if="model.trainable_parameters !== undefined"><dt>可训练参数</dt><dd>{{ parameters.format(model.trainable_parameters) }}</dd></div>
         </dl>
 
-        <div class="model-graph-heading">
-          <h2 ref="graphHeading" tabindex="-1">{{ graph.title }}</h2>
-          <button v-if="graphTrail.length > 1" class="button compact" type="button" @click="goBack">
-            <Icon class="model-back-arrow" name="arrow" :size="15" />返回上一级
-          </button>
-        </div>
+        <div class="model-graph-heading"><h2>{{ overview.title }}</h2></div>
         <div class="model-graph-workspace">
-          <ModelGraphView :key="`${model.id}:${graph.id}`" :graph="graph" :initial-node-id="frame.nodeId" @select-node="selectNode" />
+          <ModelGraphView ref="graphView" :key="model.id" :model="model" @select-node="selectedNode = $event" />
           <aside class="model-node-details" aria-label="节点详情" aria-live="polite">
             <h3>节点详情</h3>
-            <template v-if="selectedNode">
-              <h4>{{ selectedNode.label }}</h4>
+            <template v-if="selectedModel && selectedData">
+              <h4>{{ selectedModel.label }}</h4>
               <dl class="model-node-specs">
-                <div><dt>类型</dt><dd>{{ nodeKinds[selectedNode.kind] }}</dd></div>
-                <div v-if="selectedNode.shape"><dt>张量形状</dt><dd><code>{{ selectedNode.shape }}</code></dd></div>
-                <div v-if="selectedNode.parameter_count !== undefined"><dt>参数量</dt><dd>{{ parameters.format(selectedNode.parameter_count) }}</dd></div>
-                <div v-if="selectedNode.trainability"><dt>训练状态</dt><dd>{{ trainabilityLabels[selectedNode.trainability] }}</dd></div>
+                <div><dt>类型</dt><dd>{{ selectedOperation ? '算子' : nodeKinds[selectedModel.kind] }}</dd></div>
+                <div v-if="selectedModel.parameter_count !== undefined"><dt>参数量</dt><dd>{{ parameters.format(selectedModel.parameter_count) }}</dd></div>
+                <div v-if="selectedModel.trainability"><dt>训练状态</dt><dd>{{ trainabilityLabels[selectedModel.trainability] }}</dd></div>
+                <div v-if="selectedModel.detail_graph && selectedData.statePrefix"><dt>参数路径</dt><dd><code>{{ selectedData.statePrefix }}</code></dd></div>
               </dl>
-              <p v-if="selectedNode.description">{{ selectedNode.description }}</p>
-              <button v-if="selectedNode.detail_graph" class="button compact" type="button" @click="openDetail(selectedNode.detail_graph)">
-                查看子图<Icon name="arrow" :size="15" />
+              <p v-if="selectedModel.description">{{ selectedModel.description }}</p>
+              <button
+                v-if="selectedModel.detail_graph"
+                class="button compact"
+                type="button"
+                :aria-expanded="Boolean(selectedData.expanded)"
+                @click="toggleSelectedNode"
+              >
+                {{ selectedData.expanded ? '折叠子图' : '展开子图' }}
+                <Icon name="chevron" :size="15" />
               </button>
+              <div v-if="selectedData.inputShapes?.length" class="model-inspector-section">
+                <h5>输入</h5>
+                <dl class="model-port-list">
+                  <div v-for="port in selectedData.inputShapes" :key="port.id">
+                    <dt>{{ port.label ?? port.id }}</dt>
+                    <dd><code>{{ port.shape }}</code></dd>
+                  </div>
+                </dl>
+              </div>
+              <div v-if="selectedData.outputShapes?.length" class="model-inspector-section">
+                <h5>{{ model.schema_version === 1 ? '张量形状' : '输出' }}</h5>
+                <dl class="model-port-list">
+                  <div v-for="port in selectedData.outputShapes" :key="port.id">
+                    <dt v-if="model.schema_version === 2">{{ port.label ?? port.id }}</dt>
+                    <dd><code>{{ port.shape }}</code></dd>
+                  </div>
+                </dl>
+              </div>
+              <div v-if="selectedOperation" class="model-inspector-section">
+                <h5>运算关系</h5>
+                <pre class="model-operation-expression"><code>{{ selectedOperation.expression }}</code></pre>
+              </div>
+              <div v-if="selectedData.operands?.length" class="model-inspector-section">
+                <h5>参与运算的权重和缓冲区</h5>
+                <ul class="model-operand-list">
+                  <li v-for="operand in selectedData.operands" :key="operand.symbol">
+                    <strong>{{ operand.symbol }}</strong>
+                    <code>[{{ operand.shape.join(',') }}]</code>
+                    <span>{{ operand.kind === 'parameter' ? '参数' : '缓冲区' }}</span>
+                    <code class="model-operand-key">{{ operand.state_key }}</code>
+                  </li>
+                </ul>
+              </div>
             </template>
             <p v-else>选择图中的节点查看详情。</p>
           </aside>
@@ -206,6 +232,7 @@ async function goBack(): Promise<void> {
   padding: clamp(22px, 3vw, 38px);
   padding-block-start: clamp(18px, 2.2vw, 30px);
   container-type: inline-size;
+  scrollbar-gutter: stable;
 }
 .model-page-heading, .model-graph-heading, .model-navigation {
   display: flex;
@@ -306,6 +333,9 @@ async function goBack(): Promise<void> {
   border-radius: 9px;
   background: var(--surface-alt);
   overflow-wrap: anywhere;
+  max-height: clamp(390px, calc(100dvh - 280px), 690px);
+  overflow: auto;
+  overscroll-behavior: contain;
   font-size: 12px;
 }
 .model-node-details h3 { margin: 0 0 12px; color: var(--muted); font-size: 12px; font-weight: 500; }
@@ -314,6 +344,35 @@ async function goBack(): Promise<void> {
 .model-node-details .button { margin-top: 12px; }
 .model-node-specs { display: grid; gap: 7px; margin: 0 0 12px; }
 .model-node-specs div { display: flex; flex-wrap: wrap; gap: 4px 7px; align-items: baseline; }
+.model-inspector-section { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.model-inspector-section h5 { margin: 0 0 7px; color: var(--muted); font-size: 11px; font-weight: 600; }
+.model-port-list { display: grid; gap: 5px; margin: 0; }
+.model-port-list div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 7px; }
+.model-port-list dt { color: var(--muted); }
+.model-port-list dd { margin: 0; }
+.model-operation-expression {
+  margin: 0;
+  padding: 8px;
+  border-radius: 5px;
+  background: var(--surface);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.model-operand-list { display: grid; gap: 6px; list-style: none; padding: 0; margin: 0; }
+.model-operand-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--warning-bg);
+}
+.model-operand-list strong, .model-operand-list span { color: var(--warning); }
+.model-operand-list span { font-size: 10px; }
+.model-operand-key { width: 100%; color: var(--muted); font-size: 10px; }
 .model-sources { margin-top: 25px; }
 .model-sources ul { list-style: none; padding: 0; margin: 10px 0 0; }
 .model-sources li { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
@@ -322,5 +381,6 @@ async function goBack(): Promise<void> {
 .model-sources code { color: var(--muted); font-size: 11px; line-height: 1.6; }
 @container (max-width: 590px) {
   .model-graph-workspace { grid-template-columns: minmax(0, 1fr); }
+  .model-node-details { max-height: none; }
 }
 </style>

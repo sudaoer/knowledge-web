@@ -23,17 +23,31 @@
 
 | 字段 | 内容 |
 | --- | --- |
-| `schema_version` | 固定为 `1` |
+| `schema_version` | 新版结构使用 `2`，服务也读取 `1` |
 | `id`、`title`、`version`、`summary` | 模型标识、标题、版本和简述 |
 | `parameters`、`trainable_parameters` | 总参数量及可选的可训练参数量 |
 | `sources` | 来源列表。条目含 `label`、`reference`、可选的 `href`。链接使用 HTTPS 或指向知识库内文件的相对路径，基准为模型文件所在目录 |
 | `graphs` | 图列表。每个图含 `id`、`title`、`nodes`、`edges`。总览图的标识为 `overview` |
 
-节点必填 `id`、`label`、`kind`，其中 `kind` 取 `input`、`module` 或 `output`。
-可选字段 `shape`、`parameter_count`、`trainability`、`description`、`detail_graph`
-分别记录张量形状、参数量、可训练状态（`frozen` 或 `trainable`）、节点说明及关联子图标识。
-连线使用同一图内的 `source` 和 `target` 节点标识，可附 `label`。前向图和子图引用均为有向无环图，
-子图可以从总览进入。
+两个版本的节点均需 `id`、`label`、`kind`，其中 `kind` 取 `input`、`module` 或
+`output`。可选的 `parameter_count`、`trainability` 和 `description` 分别记录参数量、
+可训练状态（`frozen` 或 `trainable`）和说明。`detail_graph` 引用子图。前向图和子图
+引用均为有向无环图，子图可以从总览进入。
+
+新版节点增加 `inputs: [{id,label?}]` 和 `outputs: [{id,label?,shape}]`，连线使用
+`{source,source_port,target,target_port,label?}`。每个输入端口有一条入边，输出允许
+分流。激活 `shape` 是单样本的整数维列表，标量为 `[]`。图的 `input` 节点以
+`value` 为内部输出端口，`output` 节点以 `value` 为内部输入端口。子图内的这两类
+边界节点用各自的节点标识对应父模块的具名端口，并与父图核对形状。
+
+新版模块节点用 `detail_graph` 描述可展开的模块，或用
+`operation: {expression,operands?}` 描述一个算子。计算式作为文本显示。
+`operands` 的条目含 `symbol`、`state_key`、`kind`（`parameter` 或 `buffer`）
+和 `shape`。各级模块可写 `state_prefix`，按父到子顺序与 `state_key` 拼接，
+得到完整的状态键。权重的 `shape` 保留存储维度。
+
+旧版保留节点的文本 `shape` 与 `{source,target,label?}` 连线。画布按单样本格式显示
+旧式批次占位形状，父图的连线接到展开模块的边界。
 
 ## 论文
 

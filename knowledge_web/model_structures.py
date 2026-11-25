@@ -22,6 +22,9 @@ _ID = re.compile(_ID_PATTERN)
 
 type StructureId = Annotated[str, Field(pattern=rf"^{_ID_PATTERN}$")]
 type ParameterCount = Annotated[int, Field(ge=0)]
+type StateKey = Annotated[str, Field(pattern=r"^[^./\\\s]+(?:\.[^./\\\s]+)*$")]
+type TensorShape = list[Annotated[int, Field(gt=0)]]
+type PortEndpoint = tuple[str, str]
 
 
 def model_id_from_filename(name: str) -> str | None:
@@ -48,15 +51,18 @@ class ModelSource(_StructureRecord):
     href: str | None = None
 
 
-class ModelNode(_StructureRecord):
+class _ModelNode(_StructureRecord):
     id: StructureId
     label: str = Field(min_length=1)
     kind: Literal["input", "module", "output"]
-    shape: str | None = None
     parameter_count: ParameterCount | None = None
     trainability: Literal["frozen", "trainable"] | None = None
     description: str | None = None
     detail_graph: StructureId | None = None
+
+
+class ModelNode(_ModelNode):
+    shape: str | None = None
 
 
 class ModelEdge(_StructureRecord):
@@ -65,11 +71,11 @@ class ModelEdge(_StructureRecord):
     label: str | None = None
 
 
-class ModelGraph(_StructureRecord):
+class _ModelGraph[Node: _ModelNode, Edge: ModelEdge](_StructureRecord):
     id: StructureId
     title: str = Field(min_length=1)
-    nodes: list[ModelNode] = Field(min_length=1)
-    edges: list[ModelEdge]
+    nodes: list[Node] = Field(min_length=1)
+    edges: list[Edge]
 
     @model_validator(mode="after")
     def validate_edges(self) -> Self:
@@ -88,12 +94,93 @@ class ModelGraph(_StructureRecord):
         return self
 
 
-class ModelStructure(ModelSummary):
-    schema_version: int = Field(ge=1, le=1)
+class ModelGraph(_ModelGraph[ModelNode, ModelEdge]):
+    pass
+
+
+class ModelPort(_StructureRecord):
+    id: StructureId
+    label: str | None = None
+
+
+class ModelOutputPort(ModelPort):
+    shape: TensorShape
+
+
+class ModelOperand(_StructureRecord):
+    symbol: str = Field(min_length=1)
+    state_key: StateKey
+    kind: Literal["parameter", "buffer"]
+    shape: TensorShape
+
+
+class ModelOperation(_StructureRecord):
+    expression: str = Field(min_length=1)
+    operands: list[ModelOperand] | None = None
+
+    @model_validator(mode="after")
+    def validate_symbols(self) -> Self:
+        if self.operands is not None and len({operand.symbol for operand in self.operands}) != len(self.operands):
+            raise ValueError("操作数的符号必须互不相同")
+        return self
+
+
+class ModelNodeV2(_ModelNode):
+    inputs: list[ModelPort]
+    outputs: list[ModelOutputPort]
+    state_prefix: StateKey | None = None
+    operation: ModelOperation | None = None
+
+    @model_validator(mode="after")
+    def validate_node(self) -> Self:
+        inputs = {port.id for port in self.inputs}
+        outputs = {port.id for port in self.outputs}
+        if len(inputs) != len(self.inputs) or len(outputs) != len(self.outputs):
+            raise ValueError(f"节点 {self.id} 含有重复的端口标识")
+        if self.kind == "module":
+            if (self.detail_graph is None) == (self.operation is None):
+                raise ValueError(f"模块节点 {self.id} 须指定一个子图或一个算子")
+            return self
+        if self.detail_graph is not None or self.operation is not None or self.state_prefix is not None:
+            raise ValueError(f"边界节点 {self.id} 只声明数据端口")
+        if self.kind == "input" and (inputs or outputs != {"value"}):
+            raise ValueError(f"输入边界节点 {self.id} 须有一个 value 输出端口")
+        if self.kind == "output" and (inputs != {"value"} or outputs):
+            raise ValueError(f"输出边界节点 {self.id} 须有一个 value 输入端口")
+        return self
+
+
+class ModelEdgeV2(ModelEdge):
+    source_port: StructureId
+    target_port: StructureId
+
+
+class ModelGraphV2(_ModelGraph[ModelNodeV2, ModelEdgeV2]):
+    def incoming_shapes(self) -> dict[PortEndpoint, TensorShape]:
+        inputs = {(node.id, port.id) for node in self.nodes for port in node.inputs}
+        outputs = {(node.id, port.id): port.shape for node in self.nodes for port in node.outputs}
+        incoming: dict[PortEndpoint, TensorShape] = {}
+        for edge in self.edges:
+            source = (edge.source, edge.source_port)
+            target = (edge.target, edge.target_port)
+            if source not in outputs:
+                raise ValueError(f"图 {self.id} 的连线引用了不存在的输出端口 {'.'.join(source)}")
+            if target not in inputs:
+                raise ValueError(f"图 {self.id} 的连线引用了不存在的输入端口 {'.'.join(target)}")
+            if target in incoming:
+                raise ValueError(f"图 {self.id} 的输入端口 {'.'.join(target)} 有多个来源")
+            incoming[target] = outputs[source]
+        missing = inputs.difference(incoming)
+        if missing:
+            raise ValueError(f"图 {self.id} 的输入端口 {'.'.join(min(missing))} 没有来源")
+        return incoming
+
+
+class _ModelStructure[Graph: ModelGraph | ModelGraphV2](ModelSummary):
     parameters: ParameterCount
     trainable_parameters: ParameterCount | None = None
     sources: list[ModelSource]
-    graphs: list[ModelGraph]
+    graphs: list[Graph]
 
     @model_validator(mode="after")
     def validate_structure(self) -> Self:
@@ -124,6 +211,53 @@ class ModelStructure(ModelSummary):
         if len(reached) != len(children):
             raise ValueError("存在无法从总览打开的子图")
         return self
+
+
+class ModelStructureV1(_ModelStructure[ModelGraph]):
+    schema_version: int = Field(ge=1, le=1)
+
+
+class ModelStructureV2(_ModelStructure[ModelGraphV2]):
+    schema_version: int = Field(ge=2, le=2)
+
+    @model_validator(mode="after")
+    def validate_ports(self) -> Self:
+        incoming = {graph.id: graph.incoming_shapes() for graph in self.graphs}
+        graph_inputs = {
+            graph.id: {node.id: node.outputs[0].shape for node in graph.nodes if node.kind == "input"}
+            for graph in self.graphs
+        }
+        graph_outputs = {
+            graph.id: {node.id: incoming[graph.id][(node.id, "value")] for node in graph.nodes if node.kind == "output"}
+            for graph in self.graphs
+        }
+        for graph in self.graphs:
+            for node in graph.nodes:
+                child = node.detail_graph
+                if child is None:
+                    continue
+                prefix = f"图 {graph.id} 的节点 {node.id} 与子图 {child}"
+                parent_inputs = {port.id: incoming[graph.id][(node.id, port.id)] for port in node.inputs}
+                parent_outputs = {port.id: port.shape for port in node.outputs}
+                directions = (
+                    ("输入", parent_inputs, graph_inputs[child]),
+                    ("输出", parent_outputs, graph_outputs[child]),
+                )
+                for direction, parent_ports, child_ports in directions:
+                    if parent_ports.keys() != child_ports.keys():
+                        raise ValueError(f"{prefix}的{direction}端口不一致")
+                    for port_id, shape in parent_ports.items():
+                        if shape != child_ports[port_id]:
+                            raise ValueError(f"{prefix}的{direction}端口 {port_id} 张量形状不一致")
+        return self
+
+
+type ModelStructure = ModelStructureV1 | ModelStructureV2
+
+
+class _ModelVersion(BaseModel):
+    model_config = ConfigDict(strict=True)
+    schema_version: int = Field(ge=1, le=2)
 
 
 class ModelError(_StructureRecord):
@@ -191,7 +325,9 @@ class ModelStructureStore:
         except OSError as error:
             raise HTTPException(403, "无法读取模型结构文件") from error
         try:
-            model = ModelStructure.model_validate_json(data)
+            version = _ModelVersion.model_validate_json(data).schema_version
+            model_type = ModelStructureV1 if version == 1 else ModelStructureV2
+            model = model_type.model_validate_json(data)
             if model.id != model_id:
                 raise ValueError("模型标识与文件名不一致")
             for source in model.sources:
@@ -206,6 +342,8 @@ class ModelStructureStore:
                 "missing": "缺少必填字段",
                 "extra_forbidden": "未知字段",
             }.get(issue["type"], "字段的类型、格式或取值无效")
+            if location == "schema_version" and issue["type"] != "missing":
+                message = "当前支持整数版本 1 或 2"
             raise HTTPException(422, f"模型结构无效（{location}）：{message}") from error
         except ValueError as error:
             raise HTTPException(422, f"模型结构无效：{error}") from error
