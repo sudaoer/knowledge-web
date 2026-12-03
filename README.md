@@ -101,4 +101,8 @@ pixi run test-browser
 
 接口和数据格式见 [接口约定](docs/contracts.md)，PDF2HTML 复用代码和许可证见 [来源说明](docs/pdf2html-provenance.md)，本版检查结果见 [验收记录](docs/validation.md)。
 
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)。复用代码、第三方依赖和字体各自遵循原许可证。
+
 构建时从锁定的生产依赖收集许可，连同 PDF2HTML 和 KaTeX 字体许可一起放入应用的 `licenses/`。更新前端依赖后，`pnpm build` 会重新生成依赖许可汇总。
